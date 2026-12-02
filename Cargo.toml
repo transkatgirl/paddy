@@ -3,7 +3,7 @@ name = "paddy"
 version = "0.1.0"
 edition = "2024"
 description = "Information-theoretically secure encryption and authentication"
-license = "MIT"
+license = "Unlicense"
 
 [dependencies]
 anyhow = "1"
