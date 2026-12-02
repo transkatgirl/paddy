@@ -1,0 +1,18 @@
+[package]
+name = "openentropy-tests"
+version = "0.12.3+paddy.1"
+edition = "2024"
+license = "MIT"
+authors = ["Amenti Labs"]
+description = "NIST SP 800-22 inspired randomness test battery (paddy fork with calibration fixes)"
+readme = "README.md"
+repository = "https://github.com/amenti-labs/openentropy"
+publish = false
+
+[dependencies]
+statrs = "0.18"
+rustfft = "6"
+flate2 = "1"
+
+[dev-dependencies]
+getrandom = "0.4"

@@ -1,0 +1,38 @@
+[package]
+name = "paddy"
+version = "0.1.0"
+edition = "2024"
+description = "Information-theoretically secure encryption and authentication"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+openentropy-tests = { path = "openentropy-tests" }
+serde = { version = "1", features = ["derive"] }
+statrs = "0.18"
+toml = "1"
+
+[dev-dependencies]
+getrandom = "0.4"
+
+# Used by src/fsutil/windows.rs.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+] }
+
+[workspace]
+members = ["openentropy-tests"]
+
+# The randomness test battery is far too slow unoptimized, so optimize it and
+# all dependencies in dev/test builds too. "*" doesn't match workspace members,
+# so the fork is listed by name.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.openentropy-tests]
+opt-level = 3
