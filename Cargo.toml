@@ -8,7 +8,9 @@ license = "Unlicense"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
 openentropy-tests = { path = "openentropy-tests" }
+paddy_core = { path = "paddy_core" }
 serde = { version = "1", features = ["derive"] }
 statrs = "0.18"
 toml = "1"
@@ -26,7 +28,10 @@ windows = { version = "0.101", features = [
 ] }
 
 [workspace]
-members = ["openentropy-tests"]
+members = ["openentropy-tests", "paddy_core"]
+# `cargo build` and `cargo test` cover the command and the message format
+# that it is built on. `--workspace` adds the fork of the randomness tests.
+default-members = [".", "paddy_core"]
 
 # The randomness test battery is far too slow unoptimized, so optimize it and
 # all dependencies in dev/test builds too. "*" doesn't match workspace members,
