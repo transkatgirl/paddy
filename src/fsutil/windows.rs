@@ -24,7 +24,7 @@ use ::windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_CHAR, FILE_TYPE_DISK,
-    GetFileInformationByHandle, GetFileType, OPEN_ALWAYS,
+    GetFileInformationByHandle, GetFileType,
 };
 use ::windows::core::{PCWSTR, w};
 
@@ -265,8 +265,4 @@ fn open_private(
 
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     open_private(path, GENERIC_READ.0 | GENERIC_WRITE.0, CREATE_NEW)
-}
-
-pub fn open_or_create_private_file(path: &Path) -> io::Result<File> {
-    open_private(path, GENERIC_WRITE.0, OPEN_ALWAYS)
 }

@@ -228,8 +228,8 @@ fn part_of_a_paper_message_does_not_finish_destroying_its_pad() {
     says(&err, "only 6 of the 10 lines");
     assert_eq!(bob_key.read(), interrupted);
 
-    let err = bob.decrypt(&[], block.as_bytes()).code(1).stderr();
-    says(&err, "was interrupted while erasing");
+    let err = bob.decrypt(&[], block.as_bytes()).refused();
+    says(&err, "the pad at offset 0 is erased (all zeros)");
     assert!(bob_key.gone(0..1) && bob_key.whole_from(1));
 }
 

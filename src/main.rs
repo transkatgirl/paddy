@@ -10,9 +10,8 @@ mod cli;
 mod commands;
 mod entropy;
 mod fsutil;
+mod interrupt;
 mod label;
-mod mac;
-mod message;
 mod pad;
 mod paper;
 mod quality;
@@ -33,8 +32,10 @@ fn main() -> ExitCode {
         Command::Contacts(cmd) => commands::contacts::run(cmd),
         Command::Keys { username, action } => commands::keys::run(&username, action),
         Command::Generate(args) => commands::generate::run(args),
-        Command::Encrypt(args) => commands::encrypt::run(args),
-        Command::Decrypt(args) => commands::decrypt::run(args),
+        // Ctrl-C is taken over for these two, which can reach a point where
+        // stopping would lose a message.
+        Command::Encrypt(args) => interrupt::install().and_then(|()| commands::encrypt::run(args)),
+        Command::Decrypt(args) => interrupt::install().and_then(|()| commands::decrypt::run(args)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

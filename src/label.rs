@@ -11,7 +11,7 @@
 //! holds what the two share.
 //!
 //! A message block's label doesn't say which format the message has: the
-//! first byte of the block's contents does (see `message::Form`).
+//! first byte of the block's contents does (see `commands::encrypt`).
 
 use anyhow::{Result, bail};
 use std::fmt;

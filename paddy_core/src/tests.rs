@@ -814,6 +814,41 @@ fn an_interrupted_erasure_is_finished() {
     assert_erased(&receiver, 1..3);
 }
 
+/// A cell is erased if its MAC bytes are gone, whatever else it holds.
+/// Asking finishes nothing and moves nothing.
+#[test]
+fn a_cell_is_asked_whether_it_is_erased_without_changing_it() {
+    // Cell 1 has lost only its MAC bytes, and cell 2 everything.
+    let mut asked = pad(4, 2);
+    lose_mac_bytes(&asked, &[1]);
+    overwrite(&asked, 2 * CELL_LEN, &[0; CELL_LEN]);
+    let before = contents(&asked.file);
+    for (cell, erased) in [(0, false), (1, true), (2, true), (3, false)] {
+        assert_eq!(asked.is_erased(cell).unwrap(), erased, "cell {cell}");
+    }
+    // The partial cell that the pad ends in is none of its cells, nor is any
+    // cell past it.
+    for cell in [4, 5, u32::MAX] {
+        let error = asked.is_erased(cell).unwrap_err();
+        assert!(
+            matches!(error, Error::NoRoom { cell: at, cells: 1, pad_cells: 4 } if at == cell),
+            "cell {cell}: {error}"
+        );
+    }
+    assert!(contents(&asked.file) == before, "the pad was changed");
+    assert_eq!(asked.offset, 2);
+
+    // `decrypt` refuses a message at the cells that are said to be erased,
+    // and at no others.
+    let message = encrypt(&mut pad(4, 1), b"x", Format::Sequential, block(1)).unwrap();
+    for cell in 0..4 {
+        let erased = asked.is_erased(cell).unwrap();
+        let (result, _) = try_decrypt(&mut asked, Some(cell), &message, Format::Sequential);
+        let error = result.unwrap_err();
+        assert_eq!(matches!(error, Error::Erased { .. }), erased, "{error}");
+    }
+}
+
 #[test]
 fn a_message_needs_whole_cells_that_the_pad_has() {
     // Three cells, and 100 bytes that no message uses.
@@ -1088,6 +1123,85 @@ fn the_data_is_written_out_before_the_pad_is_erased() {
     assert_erased(&receiver, 1..1 + LONG_CELLS);
 }
 
+/// A receiver is told that a message's pad is about to be erased once the
+/// message is authentic, while the pad is still as it was: after the data is
+/// out, or with nothing written for a message that was decrypted before.
+/// It isn't told of a message whose pad is kept.
+#[test]
+fn a_receiver_is_told_just_before_the_pad_is_erased() {
+    let data = [9u8; 2000];
+    for format in FORMATS {
+        // Cells 3 to 5.
+        let message = encrypt(&mut pad(8, 3), &data, format, Padding::Padme).unwrap();
+        let mut forged = message.clone();
+        *forged.last_mut().unwrap() ^= 1;
+
+        // Each time the caller is told: whether the pad is as it was, and
+        // what has been written. `writable` is whether the output can be
+        // written to.
+        let told_of = |receiver: &mut Pad, message: &[u8], writable: bool| {
+            let before = contents(&receiver.file);
+            // Reading through these doesn't disturb the pad, which is sought
+            // before every read and write, or the output, which is written
+            // by then.
+            let pad_seen = receiver.file.try_clone().unwrap();
+            let output = temp_file(&[], writable);
+            let written = output.try_clone().unwrap();
+            let mut told = Vec::new();
+            let result = receiver.decrypt_with(None, Cursor::new(message), &output, format, || {
+                told.push((contents(&pad_seen) == before, contents(&written)));
+            });
+            (result, told)
+        };
+
+        // A message that is decrypted: once, with all of the data out.
+        let mut receiver = pad(8, 3);
+        let (result, told) = told_of(&mut receiver, &message, true);
+        result.unwrap();
+        assert_eq!(told, [(true, data.to_vec())]);
+        assert_eq!(receiver.offset, 6);
+        assert_erased(&receiver, 3..6);
+
+        // One that was decrypted before, and whose erasure is finished: once,
+        // with nothing written.
+        let mut receiver = pad(8, 3);
+        lose_mac_bytes(&receiver, &[5]);
+        let (result, told) = told_of(&mut receiver, &message, true);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::AlreadyDecrypted { cell: 5 }),
+            "{error}"
+        );
+        assert_eq!(told, [(true, Vec::new())]);
+        assert_eq!(receiver.offset, 6);
+        assert_erased(&receiver, 3..6);
+
+        // Not of a forgery, of a message whose MAC key is gone (though what
+        // is left of its cells is erased), or of one whose data can't be
+        // written.
+        let mut receiver = pad(8, 3);
+        let (result, told) = told_of(&mut receiver, &forged, true);
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::NotAuthentic), "{error}");
+        assert_eq!(told, []);
+
+        lose_mac_bytes(&receiver, &[3, 4, 5]);
+        let (result, told) = told_of(&mut receiver, &message, true);
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Erased { cell: 3 }), "{error}");
+        assert_eq!(told, []);
+        assert_erased(&receiver, 3..6);
+
+        let mut receiver = pad(8, 3);
+        let (result, told) = told_of(&mut receiver, &message, false);
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Output(_)), "{error}");
+        assert_eq!(told, []);
+        assert_eq!(receiver.offset, 3);
+        assert_erased(&receiver, 0..0);
+    }
+}
+
 /// An input that reads differently the second time.
 struct Fickle {
     message: Failing,
@@ -1302,6 +1416,63 @@ fn input_that_fails_costs_a_sender_nothing_until_the_pad_is_spent() {
     let mut receiver = pad(LONG_CELLS + 10, 1);
     let error = refused(&mut receiver, &message, Format::Unordered);
     assert!(matches!(error, Error::NotAuthentic), "{error}");
+}
+
+/// A caller is told that the pad is about to be erased once nothing can
+/// refuse the message any more, and before anything is erased.
+#[test]
+fn a_caller_is_told_just_before_the_pad_is_erased() {
+    // Not of a message that isn't encrypted: one with no room, one that
+    // would run into an erased cell, and one whose input fails in its first
+    // batch.
+    let mut sender = pad(LONG_CELLS + 10, 1);
+    lose_mac_bytes(&sender, &[LONG_CELLS + 5]);
+    let before = contents(&sender.file);
+    for (offset, len, good, why) in [
+        (1, LONG + 10 * CELL_LEN, u64::MAX, "no room"),
+        (10, LONG, u64::MAX, "an erased cell"),
+        (1, 3000, 1500, "input that fails"),
+    ] {
+        sender.offset = offset;
+        let input = Failing {
+            data: Cursor::new(vec![7; len]),
+            good,
+        };
+        let mut told = false;
+        let result = sender.encrypt_with(input, io::sink(), Format::Unordered, block(1), || {
+            told = true
+        });
+        assert!(result.is_err(), "{why}");
+        assert!(!told, "{why}");
+        assert_eq!(sender.offset, offset, "{why}");
+        assert!(contents(&sender.file) == before, "{why}");
+    }
+
+    // Once, of a message of several batches and of an empty one, with the
+    // pad still whole: so nothing that it encrypts has been written either.
+    for data in [longest_data(), Vec::new()] {
+        let mut sender = pad(LONG_CELLS + 10, 1);
+        let before = contents(&sender.file);
+        // Reading through this doesn't disturb the pad, which is sought
+        // before every read and write.
+        let seen = sender.file.try_clone().unwrap();
+        let mut whole = Vec::new();
+        let mut message = Vec::new();
+        sender
+            .encrypt_with(
+                Cursor::new(&data),
+                &mut message,
+                Format::Unordered,
+                block(1),
+                || whole.push(contents(&seen) == before),
+            )
+            .unwrap();
+        assert_eq!(whole, [true], "{} bytes", data.len());
+        assert!(contents(&sender.file) != before);
+        let mut receiver = pad(LONG_CELLS + 10, 0);
+        let received = decrypt(&mut receiver, &message, Format::Unordered).unwrap();
+        assert!(received == data, "{} bytes came back wrong", data.len());
+    }
 }
 
 #[test]

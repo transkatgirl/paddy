@@ -34,18 +34,15 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
         .with_context(|| format!("could not create directory {}", path.display()))
 }
 
-/// Opens `path` for writing, creating it (user-only if `private`) if it is
-/// missing. An existing file keeps its permissions and is not truncated (see
-/// `commands::crypt::Output`).
+/// Creates `path` (user-only if `private`) and opens it for writing. Fails
+/// if anything is there already, a symbolic link included, so the file is
+/// always a new one: never one that has another name (see
+/// `commands::crypt::Output`, which opens an existing file itself).
 pub fn create_output_file(path: &Path, private: bool) -> io::Result<File> {
     if private {
-        return sys::open_or_create_private_file(path);
+        return sys::create_private_file(path);
     }
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

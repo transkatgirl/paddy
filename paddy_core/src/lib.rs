@@ -371,11 +371,32 @@ impl Pad {
     /// Nothing else may write to the pad's file during the call.
     pub fn encrypt<I: Read + Seek, O: Write>(
         &mut self,
+        input: I,
+        output: O,
+        format: Format,
+        padding: Padding,
+    ) -> Result<(), Error> {
+        self.encrypt_with(input, output, format, padding, || ())
+    }
+
+    /// [`Pad::encrypt`], for a caller that has to know when the message can
+    /// no longer be given up for nothing: one that puts off a signal from
+    /// then on, say.
+    ///
+    /// `before_erasing` is called once, just before the first of the pad is
+    /// erased. Everything that can fail and leave things as they were has
+    /// passed by then, and until then nothing has been erased or written and
+    /// [`Pad::offset`] hasn't moved. It isn't called if the call fails
+    /// first.
+    pub fn encrypt_with<I: Read + Seek, O: Write>(
+        &mut self,
         mut input: I,
         mut output: O,
         format: Format,
         padding: Padding,
+        before_erasing: impl FnOnce(),
     ) -> Result<(), Error> {
+        let mut before_erasing = Some(before_erasing);
         let data_len = remaining(&mut input).map_err(Error::Input)?;
         let body_len =
             format.message_len(data_len, padding)? - format.overhead() + LENGTH_LEN as u64;
@@ -412,6 +433,9 @@ impl Pad {
             padding.fill(0);
 
             if first {
+                if let Some(before_erasing) = before_erasing.take() {
+                    before_erasing();
+                }
                 self.spend(cell, end).map_err(Error::Erase)?;
             }
             // Erase the batch's cells before writing out anything that they
@@ -445,6 +469,7 @@ impl Pad {
     /// Giving a `cell` lets a caller search for the cell where a message
     /// belongs: the tag covers the cell where the message is tried, not the
     /// offset that it states, so a message is authentic at one cell at most.
+    /// [`Pad::is_erased`] tells such a caller which cells to skip.
     ///
     /// Until the tag is verified, no usable pad is erased and [`Pad::offset`]
     /// doesn't move, so a forgery, or a try at the wrong cell, changes
@@ -464,9 +489,31 @@ impl Pad {
     pub fn decrypt<I: Read + Seek, O: Write>(
         &mut self,
         cell: Option<u32>,
+        input: I,
+        output: O,
+        format: Format,
+    ) -> Result<(), Error> {
+        self.decrypt_with(cell, input, output, format, || ())
+    }
+
+    /// [`Pad::decrypt`], for a caller that has to know when the message's
+    /// pad is about to go: one that puts off a signal from then on, say.
+    ///
+    /// `before_erasing` is called once, just before the pad of a message
+    /// whose tag has verified starts to be erased, and before [`Pad::offset`]
+    /// moves. That is after step 2, or instead of it for a message that was
+    /// decrypted before ([`Error::AlreadyDecrypted`]), whose interrupted
+    /// erasure is finished without anything being written. It isn't called
+    /// for a message that isn't authentic, even one whose partly erased
+    /// cells are erased further ([`Error::Erased`]): being cut off there
+    /// costs nothing.
+    pub fn decrypt_with<I: Read + Seek, O: Write>(
+        &mut self,
+        cell: Option<u32>,
         mut input: I,
         mut output: O,
         format: Format,
+        before_erasing: impl FnOnce(),
     ) -> Result<(), Error> {
         let len = remaining(&mut input).map_err(Error::Input)?;
         let min = format.overhead();
@@ -493,6 +540,7 @@ impl Pad {
         if let Some(gone) = opened.erased {
             // The message is authentic, so all of these cells are spent:
             // finish the interrupted erasure that left one of them erased.
+            before_erasing();
             self.erase(cell, end).map_err(Error::Pad)?;
             return Err(Error::AlreadyDecrypted { cell: gone });
         }
@@ -514,7 +562,29 @@ impl Pad {
         }
         output.flush().map_err(Error::Output)?;
 
+        before_erasing();
         self.erase(cell, end).map_err(Error::Erase)
+    }
+
+    /// Whether `cell` is erased (see [Erasure](crate#erasure)), so that
+    /// [`Pad::decrypt`] refuses any message there with [`Error::Erased`].
+    ///
+    /// Reads only the cell's MAC bytes, and changes nothing. A caller that
+    /// searches for the cell where a message belongs can ask this first, and
+    /// skip an erased cell without the cost of [`Pad::decrypt`], which goes
+    /// over every cell that the message would use there to finish an
+    /// interrupted erasure.
+    ///
+    /// Fails with [`Error::NoRoom`] if `cell` isn't one of the pad's whole
+    /// cells.
+    pub fn is_erased(&mut self, cell: u32) -> Result<bool, Error> {
+        // One cell is what the shortest message needs.
+        self.fit(cell, 1)?;
+        match self.mac_key(cell) {
+            Ok(_) => Ok(false),
+            Err(Error::Erased { .. }) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// Reads the `body_len`-byte body and the tag of the message in the

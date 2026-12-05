@@ -1,6 +1,5 @@
 use crate::cli::KeysCmd;
-use crate::message::{CELL_LEN, cell_offset};
-use crate::pad::{check_usable_size, key_size, usable_size};
+use crate::pad::{CELL_LEN, cell_offset, check_usable_size, key_size, usable_size};
 use crate::quality;
 use crate::store::{Contact, KeyKind, KeysFile, Name};
 use crate::transfer::{export_key, import_key};

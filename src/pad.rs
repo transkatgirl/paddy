@@ -1,15 +1,25 @@
-//! Key files: reading pad material from them, and destroying it after use.
+//! Key files: opening and locking them, counting what is left of them, and
+//! destroying them. A message's pad is read and erased by `paddy_core`, in
+//! the file that a [`KeyFile`] holds open.
 
 use crate::fsutil::{announce_overwrite, is_same_file, lock, sync_parent, zero_range};
-use crate::mac;
-use crate::message::{CELL_BODY, CELL_LEN, MAX_KEY_LEN, Span, cell_offset};
 use crate::ui;
 use crate::units::format_size;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use paddy_core::{MAC_KEY_LEN, Pad, is_erased, usable_cells};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+pub use paddy_core::{CELL_LEN, MAX_PAD_LEN as MAX_KEY_LEN};
+
+/// Byte offset of the cell boundary numbered `cell`: where that cell starts.
+///
+/// `keys.toml`, the offset in a message and everything in between count
+/// cells. Byte offsets appear only in key file I/O, at `--offset`, and in
+/// program output.
+pub use paddy_core::start_of as cell_offset;
 
 pub fn key_size(path: &Path) -> Result<u64> {
     Ok(std::fs::metadata(path)
@@ -43,43 +53,21 @@ pub fn usable_size(size: u64) -> u64 {
     cell_offset(usable_cells(size))
 }
 
-/// [`usable_size`] in cells.
-fn usable_cells(size: u64) -> u32 {
-    u32::try_from(size / CELL_LEN as u64).unwrap_or(u32::MAX)
-}
-
-pub struct MessagePad {
-    /// The MAC bytes of the message's first cell.
-    pub mac_key: [u8; mac::KEY_LEN],
-    /// Encryption bytes of the message's cells, in order: one per body byte.
-    pub body: Vec<u8>,
-}
-
-/// A cell that a message needs has been destroyed (see
-/// [`KeyFile::destroy_message_pad`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Destroyed {
-    pub cell: u32,
-}
-
-impl fmt::Display for Destroyed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the pad at offset {} is erased (all zeros)",
-            cell_offset(self.cell)
-        )
-    }
+/// A cell that a message needs has been destroyed: how
+/// `paddy_core::Error::Erased` is put.
+pub fn erased_at(cell: u32) -> String {
+    let offset = cell_offset(cell);
+    format!("the pad at offset {offset} is erased (all zeros)")
 }
 
 /// The key ends before a message placed in it would (see
-/// [`KeyFile::room_for`]).
+/// [`KeyFile::no_room`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoRoom {
     /// The cell that the message would start at.
     pub cell: u32,
     /// The number of cells that the message needs.
-    pub needed: u32,
+    pub needed: u64,
     /// The number of whole cells that the key has from `cell` on. `None` if
     /// the key ends before `cell` starts.
     pub remaining: Option<u32>,
@@ -97,7 +85,7 @@ impl fmt::Display for NoRoom {
                 format_size(self.key_size)
             );
         };
-        let needed = cell_offset(self.needed);
+        let needed = self.needed.saturating_mul(CELL_LEN as u64);
         write!(
             f,
             "message needs {needed} bytes of pad ({}), but the key has only {remaining} bytes \
@@ -124,7 +112,11 @@ impl std::error::Error for NoRoom {}
 /// A lock isn't advisory everywhere (see `fsutil::TempFile`), so the key is
 /// only read and written through the handle that holds the lock.
 pub struct KeyFile {
-    file: File,
+    /// The key as `paddy_core` encrypts and decrypts with it: its file,
+    /// which is the handle that holds the lock (and what a copy of the whole
+    /// key is read from, see [`crate::transfer::export_key`]), and the cell
+    /// where the next message goes, which is 0 until it is set.
+    pub pad: Pad,
     path: PathBuf,
     size: u64,
 }
@@ -161,7 +153,7 @@ impl KeyFile {
             .with_context(|| format!("could not read key {}", path.display()))?
             .len();
         Ok(KeyFile {
-            file,
+            pad: Pad { file, offset: 0 },
             path: path.to_path_buf(),
             size,
         })
@@ -171,148 +163,31 @@ impl KeyFile {
         &self.path
     }
 
-    /// The handle that holds the lock, for copying the whole key (see
-    /// [`crate::transfer::export_key`]). Not for a message's pad: see
-    /// [`KeyFile::read_message_pad`].
-    pub fn file(&mut self) -> &mut File {
-        &mut self.file
-    }
-
     /// Whether `file`, which was opened at `path`, is this key's file, under
     /// this name or another. For detecting output that would replace the key.
     pub fn is_file(&self, file: &File, path: &Path) -> bool {
-        is_same_file(&self.file, &self.path, file, path)
+        is_same_file(&self.pad.file, &self.path, file, path)
     }
 
-    /// Errors unless all the cells of `span` are whole cells of the key.
-    ///
-    /// Everything here that reads or destroys a message's pad checks this
-    /// itself. A caller checks it first to tell a message that the key has
-    /// no room for from a key that can't be read.
-    pub fn room_for(&self, span: Span) -> Result<(), NoRoom> {
-        let cells = usable_cells(self.size);
-        if span.end_cell() <= cells {
-            return Ok(());
-        }
-        let starts_in_key = span.offset() <= self.size;
-        Err(NoRoom {
-            cell: span.cell(),
-            needed: span.cells(),
-            remaining: starts_in_key.then(|| cells.saturating_sub(span.cell())),
+    /// How `paddy_core::Error::NoRoom` is put for this key, from the fields
+    /// of the error.
+    pub fn no_room(&self, cell: u32, cells: u64, pad_cells: u32) -> NoRoom {
+        NoRoom {
+            cell,
+            needed: cells,
+            remaining: pad_cells.checked_sub(cell),
             key_size: self.size,
-        })
-    }
-
-    /// Reads the pad of the message that uses `span`. The inner `Err` is the
-    /// first destroyed cell of `span` (see [`is_destroyed`]), if it has one.
-    ///
-    /// This is the only way encryption bytes reach the message code, which
-    /// keeps each pad byte to one role: a [`Span`] starts on a cell boundary,
-    /// the MAC key is the MAC bytes there, and the body pad is encryption
-    /// bytes alone. Nothing a message claims can turn an encryption byte into
-    /// a MAC key or vice versa. ([`KeyFile::surviving_mac_key`] reads a MAC key
-    /// by the same rule.)
-    ///
-    /// Destroyed pad is refused because zeros are a MAC key that anyone can
-    /// compute a tag with, and a pad that encrypts nothing.
-    pub fn read_message_pad(&mut self, span: Span) -> Result<Result<MessagePad, Destroyed>> {
-        let cells = self.read(span, span.pad_len())?;
-        if let Some(cell) = first_destroyed_cell(span, &cells) {
-            return Ok(Err(Destroyed { cell }));
         }
-        let body_len =
-            usize::try_from(span.body_len()).context("message is too large for this platform")?;
-        Ok(Ok(split_cells(cells, body_len)))
     }
 
-    /// Destroys the pad of the message that uses `span` by zeroing its cells
-    /// and syncing. Errors, with nothing written, unless the key has room for
-    /// `span`.
-    ///
-    /// Done in three steps, each synced before the next:
-    ///
-    /// 1. the MAC bytes of every cell after the first,
-    /// 2. the MAC bytes of the first cell,
-    /// 3. everything.
-    ///
-    /// No encryption byte is touched until every cell has lost its MAC bytes.
-    /// So wherever this is interrupted, a cell missing any encryption bytes is
-    /// also missing its MAC bytes, and [`KeyFile::read_message_pad`] refuses
-    /// it: a message is never decrypted with partly destroyed pad.
-    ///
-    /// The first cell's MAC bytes (the message's MAC key) go last so that an
-    /// interrupted destruction can be completed when the message is seen
-    /// again (see `decrypt`). If the MAC key survives, the message still
-    /// authenticates, which justifies destroying the rest of its pad by
-    /// calling this again. If it is gone, every cell is already marked
-    /// destroyed: see [`KeyFile::zero_half_destroyed_cells`].
-    ///
-    /// The file is overwritten in place. What the storage does with the old
-    /// blocks (wear levelling, snapshots, backups) is out of reach.
-    pub fn destroy_message_pad(&mut self, span: Span) -> Result<()> {
-        self.room_for(span)?;
-        destroy_cells(&mut self.file, span.offset(), span.end())
-    }
-
-    /// Zeroes the rest of each cell in `span` that has lost its MAC bytes,
-    /// leaving cells with MAC bytes untouched. Returns the number of cells
-    /// zeroed.
-    ///
-    /// For a message whose MAC key is gone, as an interrupted
-    /// [`KeyFile::destroy_message_pad`] may have left it: its later cells
-    /// lost their MAC bytes before its first did, and this finishes them.
-    ///
-    /// [`KeyFile::read_message_pad`] already refuses a cell without MAC bytes,
-    /// so this never removes usable pad, which makes it safe for a message
-    /// that can't be authenticated.
-    pub fn zero_half_destroyed_cells(&mut self, span: Span) -> Result<usize> {
-        let cells = self.read(span, span.pad_len())?;
-        let unfinished: Vec<u32> = numbered(span, &cells)
-            .filter(|(_, cell)| is_destroyed(*cell) && cell[mac::KEY_LEN..].iter().any(|&b| b != 0))
-            .map(|(number, _)| number)
-            .collect();
-        if unfinished.is_empty() {
-            return Ok(0);
-        }
-        for &cell in &unfinished {
-            let at = cell_offset(cell) + mac::KEY_LEN as u64;
-            self.file.seek(SeekFrom::Start(at))?;
-            self.file.write_all(&[0u8; CELL_BODY])?;
-        }
-        self.file.sync_all()?;
-        Ok(unfinished.len())
-    }
-
-    /// The MAC key of the message that uses `span`: the MAC bytes of its
-    /// first cell, which is all that is read. `None` if that cell has been
-    /// destroyed.
-    ///
-    /// A message is authenticated with this before the rest of its pad is
-    /// read (see [`KeyFile::read_message_pad`]). An interrupted destruction
-    /// zeroes this key last (see [`KeyFile::destroy_message_pad`]), so a
-    /// message whose pad is partly destroyed can still be authenticated,
-    /// though not decrypted.
-    pub fn surviving_mac_key(&mut self, span: Span) -> Result<Option<[u8; mac::KEY_LEN]>> {
-        let mac_key: [u8; mac::KEY_LEN] = self
-            .read(span, mac::KEY_LEN as u64)?
-            .try_into()
-            .expect("a MAC key was read");
-        Ok((!is_destroyed(&mac_key)).then_some(mac_key))
-    }
-
-    /// Every cell other than `origin` where the key has room for a message
-    /// of `cells` cells. `origin` may be past the end of the key.
+    /// Every whole cell of the key other than `origin`, which may be past
+    /// the end of the key.
     ///
     /// The nearest to `origin` come first: the one before it, the one after
     /// it, the second before it, and so on. When one side runs out, the rest
     /// of the other follows.
-    ///
-    /// These are only candidates: a cell there may be destroyed (see
-    /// [`KeyFile::surviving_mac_key`]).
-    pub fn starts_around(&self, origin: u32, cells: u64) -> impl Iterator<Item = u32> + use<> {
-        // A message can start at any of the first `count` cells.
-        let count = (u64::from(usable_cells(self.size)) + 1).saturating_sub(cells);
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
+    pub fn cells_around(&self, origin: u32) -> impl Iterator<Item = u32> + use<> {
+        let count = usable_cells(self.size);
         let mut before = (0..origin.min(count)).rev();
         let mut after = origin.saturating_add(1).min(count)..count;
         let mut backwards = false;
@@ -326,84 +201,64 @@ impl KeyFile {
         })
     }
 
-    /// The first intact cell in `start..end` and the number of intact cells
-    /// there, or `None` if there are none. Errors if the range runs past the
-    /// key's whole cells.
-    pub fn intact_cells(&mut self, start: u32, end: u32) -> Result<Option<(u32, u32)>> {
-        if start >= end {
-            return Ok(None);
-        }
-        if end > usable_cells(self.size) {
-            bail!("the key ends before offset {}", cell_offset(end));
-        }
-        intact_cells_in(&mut self.file, start, end)
-            .with_context(|| format!("could not read key {}", self.path.display()))
+    /// Whether `cell`, one of the key's whole cells, is erased. Only its MAC
+    /// bytes are read, and nothing is changed (see
+    /// `paddy_core::Pad::is_erased`).
+    pub fn is_erased(&mut self, cell: u32) -> Result<bool> {
+        self.pad.is_erased(cell).map_err(|error| match error {
+            paddy_core::Error::Pad(e) => {
+                anyhow!(e).context(format!("could not read key {}", self.path.display()))
+            }
+            other => anyhow!(other),
+        })
+    }
+
+    /// The first cell from `start` on that hasn't been erased, if there is
+    /// one: where the key's unused pad goes on.
+    pub fn first_intact_cell(&mut self, start: u32) -> Result<Option<u32>> {
+        self.find_cell(start, |erased| !erased)
     }
 
     /// The number of destroyed cells among the key's whole cells, which are
     /// the ones that messages use (see [`usable_size`]).
     pub fn destroyed_cells(&mut self) -> Result<u64> {
-        let cells = usable_cells(self.size);
-        let intact = self.intact_cells(0, cells)?.map_or(0, |(_, count)| count);
-        Ok(u64::from(cells - intact))
+        let mut destroyed = 0;
+        self.find_cell(0, |erased| {
+            destroyed += u64::from(erased);
+            false
+        })?;
+        Ok(destroyed)
     }
 
-    /// Reads the first `len` bytes of the pad of `span`. Errors unless the
-    /// key has room for `span` (see [`KeyFile::room_for`]). Private: message
-    /// code must go through [`KeyFile::read_message_pad`].
-    fn read(&mut self, span: Span, len: u64) -> Result<Vec<u8>> {
-        self.room_for(span)?;
-        let len = usize::try_from(len).context("message is too large for this platform")?;
-        let mut pad = vec![0u8; len];
-        self.file.seek(SeekFrom::Start(span.offset()))?;
-        self.file
-            .read_exact(&mut pad)
-            .with_context(|| format!("could not read key {}", self.path.display()))?;
-        Ok(pad)
-    }
-}
-
-/// Whether a cell has been destroyed: its MAC bytes are all zero, whatever
-/// the rest holds (see [`KeyFile::destroy_message_pad`]). `cell` may be just
-/// the leading MAC bytes. An intact cell tests true with probability 2^-256.
-fn is_destroyed(cell: &[u8]) -> bool {
-    cell[..mac::KEY_LEN].iter().all(|&b| b == 0)
-}
-
-/// [`KeyFile::intact_cells`] for cells `start..end` of `key`, all of which
-/// must be within it.
-fn intact_cells_in(key: &mut File, start: u32, end: u32) -> io::Result<Option<(u32, u32)>> {
-    const BATCH: u32 = 1024;
-    key.seek(SeekFrom::Start(cell_offset(start)))?;
-    let mut buf = vec![0u8; end.saturating_sub(start).min(BATCH) as usize * CELL_LEN];
-    let (mut first, mut count) = (None, 0);
-    let mut at = start;
-    while at < end {
-        let batch = (end - at).min(BATCH);
-        let cells = &mut buf[..batch as usize * CELL_LEN];
-        key.read_exact(cells)?;
-        let (cells, _) = cells.as_chunks::<CELL_LEN>();
-        for (number, cell) in (at..end).zip(cells) {
-            if !is_destroyed(cell) {
-                first.get_or_insert(number);
-                count += 1;
+    /// The first of the key's whole cells from `start` on that is `wanted`,
+    /// which is told whether each cell in turn is erased. Reads no further
+    /// than that cell.
+    fn find_cell(
+        &mut self,
+        start: u32,
+        mut wanted: impl FnMut(bool) -> bool,
+    ) -> Result<Option<u32>> {
+        const BATCH: u32 = 1024;
+        let end = usable_cells(self.size);
+        let key = &mut self.pad.file;
+        let mut buf = vec![0u8; end.saturating_sub(start).min(BATCH) as usize * CELL_LEN];
+        let found = (|| -> io::Result<Option<u32>> {
+            key.seek(SeekFrom::Start(cell_offset(start)))?;
+            for at in (start..end).step_by(BATCH as usize) {
+                let batch = (end - at).min(BATCH);
+                let cells = &mut buf[..batch as usize * CELL_LEN];
+                key.read_exact(cells)?;
+                let (cells, _) = cells.as_chunks::<CELL_LEN>();
+                for (number, cell) in (at..end).zip(cells) {
+                    if wanted(is_erased(cell)) {
+                        return Ok(Some(number));
+                    }
+                }
             }
-        }
-        at += batch;
+            Ok(None)
+        })();
+        found.with_context(|| format!("could not read key {}", self.path.display()))
     }
-    Ok(first.map(|first| (first, count)))
-}
-
-/// The cells of `span`, each with its number. `pad` is all of the span's pad.
-fn numbered(span: Span, pad: &[u8]) -> impl Iterator<Item = (u32, &[u8; CELL_LEN])> {
-    let (cells, _) = pad.as_chunks::<CELL_LEN>();
-    (span.cell()..span.end_cell()).zip(cells)
-}
-
-fn first_destroyed_cell(span: Span, pad: &[u8]) -> Option<u32> {
-    numbered(span, pad)
-        .find(|(_, cell)| is_destroyed(*cell))
-        .map(|(number, _)| number)
 }
 
 /// Zeroes a whole key, then deletes the file.
@@ -412,10 +267,11 @@ fn first_destroyed_cell(span: Span, pad: &[u8]) -> Option<u32> {
 /// forge messages that the receiver will accept, and a receiving key lets
 /// them read whatever is sent with it afterwards.
 ///
-/// Uses the same steps as [`KeyFile::destroy_message_pad`], MAC bytes of
-/// every cell first, so that an interruption leaves a key with some cells
-/// destroyed rather than cells that still authenticate messages but encrypt
-/// with zeros. The same in-place caveat applies.
+/// The MAC bytes of every cell go first, as when `paddy_core` erases a
+/// message's pad, so that an interruption leaves a key with some cells
+/// erased rather than cells that still authenticate messages but encrypt
+/// with zeros. The file is overwritten in place: what the storage does with
+/// the old blocks (wear levelling, snapshots, backups) is out of reach.
 ///
 /// The key is locked while it is overwritten (see [`KeyFile`]), so a process
 /// that is using it finishes with its message's pad first.
@@ -441,7 +297,7 @@ pub fn destroy_key(path: &Path) -> Result<()> {
             lock(&key).context("it could not be locked")?;
             let size = key.metadata()?.len();
             announce_overwrite(path, size);
-            destroy_cells(&mut key, 0, size)
+            destroy_cells(&mut key, size)
         })()
         .with_context(|| format!("could not erase key {}", path.display()))?;
     }
@@ -457,119 +313,42 @@ pub fn destroy_key(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Zeroes the cells starting in `start..end`, in the steps described at
-/// [`KeyFile::destroy_message_pad`], and syncs. `start` is a cell boundary;
-/// `end` needn't be, as a key can end mid-cell.
-fn destroy_cells(key: &mut File, start: u64, end: u64) -> Result<()> {
-    let second_cell = (start + CELL_LEN as u64).min(end);
-    if second_cell < end {
-        zero_mac_bytes(key, second_cell, end)?;
-        key.sync_data()?;
-    }
-    zero_mac_bytes(key, start, second_cell)?;
-    key.sync_data()?;
-    zero_range(key, start, end)?;
-    key.sync_all()?;
-    Ok(())
-}
-
-/// Zeroes the MAC bytes of every cell starting in `start..end`. `start` is a
-/// cell boundary; `end` needn't be.
-fn zero_mac_bytes(key: &mut File, start: u64, end: u64) -> Result<()> {
-    let zeros = [0u8; mac::KEY_LEN];
-    let mut cell = start;
-    while cell < end {
-        let n = (end - cell).min(mac::KEY_LEN as u64) as usize;
+/// Zeroes a key of `size` bytes, the MAC bytes of every cell first, and
+/// syncs. The key needn't end on a cell boundary.
+fn destroy_cells(key: &mut File, size: u64) -> Result<()> {
+    let zeros = [0u8; MAC_KEY_LEN];
+    let mut cell = 0;
+    while cell < size {
+        let n = (size - cell).min(MAC_KEY_LEN as u64) as usize;
         key.seek(SeekFrom::Start(cell))?;
         key.write_all(&zeros[..n])?;
         cell += CELL_LEN as u64;
     }
+    key.sync_data()?;
+    zero_range(key, 0, size)?;
+    key.sync_all()?;
     Ok(())
-}
-
-/// Splits whole cells into the first cell's MAC key and the first `body_len`
-/// encryption bytes.
-fn split_cells(mut cells: Vec<u8>, body_len: usize) -> MessagePad {
-    let count = cells.len() / CELL_LEN;
-    assert!(
-        count > 0 && cells.len() == count * CELL_LEN && body_len <= count * CELL_BODY,
-        "pad doesn't match the message's cells"
-    );
-    let mac_key = cells[..mac::KEY_LEN]
-        .try_into()
-        .expect("a cell holds a MAC key");
-    // Compact in place: shift each cell's encryption bytes over its MAC bytes.
-    for i in 0..count {
-        cells.copy_within(
-            i * CELL_LEN + mac::KEY_LEN..(i + 1) * CELL_LEN,
-            i * CELL_BODY,
-        );
-    }
-    cells.truncate(body_len);
-    MessagePad {
-        mac_key,
-        body: cells,
-    }
-}
-
-pub fn xor_in_place(data: &mut [u8], pad: &[u8]) {
-    assert_eq!(data.len(), pad.len(), "pad length mismatch");
-    for (d, p) in data.iter_mut().zip(pad) {
-        *d ^= p;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{TempPath, random_file, temp_path};
-
-    /// Largest body that fits in one cell.
-    const ONE_CELL: u64 = CELL_BODY as u64;
-
-    fn span(cell: u32, body_len: u64) -> Span {
-        Span::new(cell, body_len).unwrap()
-    }
+    use std::ops::Range;
 
     fn open(path: &Path) -> KeyFile {
         KeyFile::open(path).unwrap()
     }
 
-    /// Cells with 0xAA in their MAC bytes and the cell index in their
-    /// encryption bytes.
-    fn labelled_cells(count: usize) -> Vec<u8> {
-        (0..count)
-            .flat_map(|i| {
-                let mut cell = vec![i as u8; CELL_LEN];
-                cell[..mac::KEY_LEN].fill(0xAA);
-                cell
-            })
-            .collect()
-    }
-
-    #[test]
-    fn body_pad_skips_mac_bytes() {
-        let body = CELL_BODY;
-        for (count, body_len) in [
-            (1, 0),
-            (1, 1),
-            (1, body),
-            (2, body + 1),
-            (3, 2 * body + 5),
-            (3, 3 * body),
-        ] {
-            let pad = split_cells(labelled_cells(count), body_len);
-            assert_eq!(pad.mac_key, [0xAA; 32]);
-            assert_eq!(pad.body.len(), body_len);
-            for (i, &b) in pad.body.iter().enumerate() {
-                assert_eq!(b as usize, i / body, "body byte {i} of {body_len}");
-            }
-        }
-    }
-
     /// A key of `cells` cells plus a partial one.
     fn temp_key(test: &str, cells: usize) -> (TempPath, Vec<u8>) {
         random_file(&format!("pad-{test}"), cells * CELL_LEN + 100)
+    }
+
+    /// Zeroes `cells` of `key`, as a message that used them leaves them.
+    fn spend(key: &mut KeyFile, cells: Range<u32>) {
+        let (start, end) = (cell_offset(cells.start), cell_offset(cells.end));
+        zero_range(&mut key.pad.file, start, end).unwrap();
     }
 
     #[test]
@@ -580,15 +359,9 @@ mod tests {
         assert_eq!(usable_size(key.size), cell_offset(3));
         assert_eq!(usable_size(cell_offset(1) - 1), 0);
         assert_eq!(usable_size(cell_offset(1)), cell_offset(1));
-        assert_eq!(usable_cells(key.size), 3);
-        assert_eq!(usable_cells(cell_offset(1) - 1), 0);
+        assert_eq!((cell_offset(3), cell_offset(5)), (3072, 5120));
 
-        assert_eq!(key.room_for(span(0, 2 * ONE_CELL + 1)), Ok(()));
-        assert_eq!(key.room_for(span(2, ONE_CELL)), Ok(()));
-        let no_room = |cell: u32, body_len: u64| key.room_for(span(cell, body_len)).unwrap_err();
-        let short = no_room(0, 3 * ONE_CELL + 1);
-        assert_eq!((short.cell, short.needed, short.remaining), (0, 4, Some(3)));
-        let short = no_room(2, ONE_CELL + 1);
+        let short = key.no_room(2, 2, 3);
         assert_eq!((short.cell, short.needed, short.remaining), (2, 2, Some(1)));
         assert_eq!(
             short.to_string(),
@@ -596,15 +369,16 @@ mod tests {
              (1.02 kB) left at offset 2048"
         );
         // Cell 3 is the partial one that the key ends in.
-        let short = no_room(3, 0);
+        let short = key.no_room(3, 1, 3);
         assert_eq!((short.needed, short.remaining), (1, Some(0)));
         // Cell 4 starts past the end of the key.
-        let past = no_room(4, 0);
+        let past = key.no_room(4, 1, 3);
         assert_eq!((past.cell, past.needed, past.remaining), (4, 1, None));
         assert_eq!(
             past.to_string(),
             "offset 4096 is past the end of the key (3172 bytes, 3.17 kB)"
         );
+        assert_eq!(erased_at(2), "the pad at offset 2048 is erased (all zeros)");
     }
 
     #[test]
@@ -625,51 +399,6 @@ mod tests {
         assert_eq!(usable_size(MAX_KEY_LEN), MAX_KEY_LEN);
         assert_eq!(usable_size(MAX_KEY_LEN + cell_offset(5)), MAX_KEY_LEN);
         assert_eq!(usable_size(u64::MAX), MAX_KEY_LEN);
-        assert_eq!(usable_cells(MAX_KEY_LEN - 1), u32::MAX - 1);
-        assert_eq!(usable_cells(u64::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn destroying_zeroes_exactly_the_message_cells() {
-        let (path, pad) = temp_key("destroy", 6);
-        let cell = CELL_LEN;
-        let body = ONE_CELL;
-        // A message in cells 1-3: one byte more than two cells hold.
-        let mut key = open(&path);
-        key.destroy_message_pad(span(1, 2 * body + 1)).unwrap();
-        let after = std::fs::read(&path).unwrap();
-        assert_eq!(after.len(), pad.len());
-        assert_eq!(after[..cell], pad[..cell], "cell before");
-        assert!(after[cell..4 * cell].iter().all(|&b| b == 0));
-        assert_eq!(after[4 * cell..], pad[4 * cell..], "cells after");
-
-        assert!(key.read_message_pad(span(0, body)).unwrap().is_ok());
-        let later = key.read_message_pad(span(4, 2 * body)).unwrap();
-        assert!(later.is_ok());
-        let mut destroyed_at = |cell: u32, body_len: u64| {
-            key.read_message_pad(span(cell, body_len))
-                .unwrap()
-                .err()
-                .expect("destroyed pad must be refused")
-        };
-        assert_eq!(destroyed_at(1, 16).cell, 1);
-        assert_eq!(destroyed_at(2, 16).cell, 2);
-        assert_eq!(destroyed_at(3, 2 * body).cell, 3);
-        // Starts in an intact cell and runs into a destroyed one.
-        assert_eq!(destroyed_at(0, body + 1).cell, 1);
-        // The error message gives the offset in bytes.
-        let said = destroyed_at(2, 16).to_string();
-        assert!(
-            said.contains("the pad at offset 2048 is erased (all zeros)"),
-            "{said}"
-        );
-
-        // Out of range: nothing is read or written.
-        assert!(key.read_message_pad(span(5, body + 1)).is_err());
-        assert!(key.destroy_message_pad(span(5, body + 1)).is_err());
-        assert!(key.destroy_message_pad(span(6, 1)).is_err());
-        assert!(key.destroy_message_pad(span(1 << 30, 1)).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), after);
     }
 
     #[test]
@@ -687,12 +416,12 @@ mod tests {
         // `other` holds the lock now, so opening the key waits for it.
         let waiting = std::thread::spawn({
             let path = path.to_path_buf();
-            move || open(&path).read_message_pad(span(0, 16)).unwrap().is_ok()
+            move || open(&path).destroyed_cells().unwrap()
         });
         std::thread::sleep(Duration::from_millis(200));
         assert!(!waiting.is_finished(), "a locked key was opened");
         drop(other);
-        assert!(waiting.join().unwrap());
+        assert_eq!(waiting.join().unwrap(), 0);
     }
 
     #[test]
@@ -711,8 +440,6 @@ mod tests {
         let wait = || std::thread::sleep(Duration::from_millis(200));
 
         let mut key = open(&path);
-        let message = span(1, 16);
-        assert!(key.read_message_pad(message).unwrap().is_ok());
         let exporting = std::thread::spawn({
             let (path, copy) = (path.clone(), copy.clone());
             move || export_key(&path, &copy, false, false).unwrap()
@@ -720,7 +447,7 @@ mod tests {
         wait();
         assert!(!exporting.is_finished(), "a locked key was copied");
         assert!(!copy.exists());
-        key.destroy_message_pad(message).unwrap();
+        spend(&mut key, 1..2);
         drop(key);
         // The export waited: it counted the destroyed cell, and copied the
         // key as it was left.
@@ -768,132 +495,51 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         assert_eq!(key.destroyed_cells().unwrap(), 0);
-        key.file().rewind().unwrap();
+        key.pad.file.rewind().unwrap();
         let mut copy = Vec::new();
-        key.file().read_to_end(&mut copy).unwrap();
+        key.pad.file.read_to_end(&mut copy).unwrap();
         assert_eq!(copy, pad);
     }
 
     #[test]
-    fn a_cell_without_its_mac_bytes_is_destroyed() {
-        let mut cells = labelled_cells(3);
-        // As the pad of a message in cells 5-7.
-        let message = span(5, 2 * ONE_CELL + 1);
-        assert_eq!(first_destroyed_cell(message, &cells), None);
-        let cell = CELL_LEN;
-        cells[2 * cell..2 * cell + mac::KEY_LEN].fill(0);
-        assert_eq!(first_destroyed_cell(message, &cells), Some(7));
-        // One nonzero MAC byte, the last: not destroyed.
-        cells[2 * cell + 31] = 1;
-        assert_eq!(first_destroyed_cell(message, &cells), None);
-        // Zeros in the encryption bytes alone don't count.
-        cells[mac::KEY_LEN..cell].fill(0);
-        assert_eq!(first_destroyed_cell(message, &cells), None);
-    }
-
-    #[test]
-    fn a_half_destroyed_cell_is_finished_and_a_whole_one_left_alone() {
-        let (path, pad) = temp_key("finish", 5);
-        let (cell, mac) = (CELL_LEN, mac::KEY_LEN);
-        // A message in cells 1-3.
-        let message = span(1, 2 * ONE_CELL + 1);
-        let mac_key = || open(&path).surviving_mac_key(message).unwrap();
-        let finish = |span: Span| open(&path).zero_half_destroyed_cells(span);
-        assert_eq!(mac_key().unwrap(), pad[cell..cell + mac]);
-
-        // Intact: nothing to finish.
-        assert_eq!(finish(message).unwrap(), 0);
-        assert_eq!(std::fs::read(&path).unwrap(), pad);
-
-        // Interrupted in step 1, after the last cell's MAC bytes: only that
-        // cell is finished.
-        let mut bytes = pad.clone();
-        bytes[3 * cell..3 * cell + mac].fill(0);
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(open(&path).read_message_pad(message).unwrap().is_err());
-        assert!(mac_key().is_some(), "the message's MAC key is still there");
-        assert_eq!(finish(message).unwrap(), 1);
-        let after = std::fs::read(&path).unwrap();
-        assert_eq!(after[..3 * cell], pad[..3 * cell]);
-        assert!(after[3 * cell..4 * cell].iter().all(|&b| b == 0));
-        assert_eq!(after[4 * cell..], pad[4 * cell..]);
-
-        // Interrupted in step 3, a cell and a half in.
-        let mut bytes = pad.clone();
-        for i in 1..4 {
-            bytes[i * cell..i * cell + mac].fill(0);
-        }
-        bytes[cell..2 * cell + 500].fill(0);
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(mac_key(), None);
-        assert_eq!(finish(message).unwrap(), 2);
-        let after = std::fs::read(&path).unwrap();
-        assert_eq!(after[..cell], pad[..cell], "cell before");
-        assert!(after[cell..4 * cell].iter().all(|&b| b == 0));
-        assert_eq!(after[4 * cell..], pad[4 * cell..], "cells after");
-        // Idempotent.
-        assert_eq!(finish(message).unwrap(), 0);
-
-        // Out-of-range spans touch nothing.
-        assert!(finish(span(4, ONE_CELL + 1)).is_err());
-        assert!(finish(span(1 << 30, 1)).is_err());
-        assert!(open(&path).surviving_mac_key(span(1 << 30, 1)).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), after);
-    }
-
-    #[test]
-    fn intact_cells_are_counted() {
+    fn unused_pad_goes_on_at_the_first_intact_cell() {
         let (path, _) = temp_key("intact", 6);
         let mut key = open(&path);
-        let intact =
-            |key: &mut KeyFile, start: u32, end: u32| key.intact_cells(start, end).unwrap();
-        assert_eq!(intact(&mut key, 0, 6), Some((0, 6)));
-        assert_eq!(intact(&mut key, 2, 5), Some((2, 3)));
-        assert_eq!(intact(&mut key, 3, 3), None);
-        assert_eq!(intact(&mut key, 5, 2), None);
-
-        // Destroy cells 1-3.
-        key.destroy_message_pad(span(1, 2 * ONE_CELL + 1)).unwrap();
-        assert_eq!(intact(&mut key, 0, 6), Some((0, 3)));
-        assert_eq!(intact(&mut key, 1, 6), Some((4, 2)));
-        assert_eq!(intact(&mut key, 1, 4), None);
-        assert_eq!(intact(&mut key, 0, 1), Some((0, 1)));
-
-        assert!(key.intact_cells(0, 7).is_err());
-        assert!(key.intact_cells(6, 7).is_err());
+        for start in [0, 2, 5] {
+            assert_eq!(key.first_intact_cell(start).unwrap(), Some(start));
+        }
+        spend(&mut key, 1..4);
+        for (start, first) in [(0, Some(0)), (1, Some(4)), (3, Some(4)), (5, Some(5))] {
+            assert_eq!(key.first_intact_cell(start).unwrap(), first, "{start}");
+        }
+        // The partial cell that the key ends in is never that.
+        spend(&mut key, 4..6);
+        for start in [1, 6, 7, u32::MAX] {
+            assert_eq!(key.first_intact_cell(start).unwrap(), None, "{start}");
+        }
+        assert_eq!(key.first_intact_cell(0).unwrap(), Some(0));
     }
 
     #[test]
     fn a_message_is_looked_for_nearest_first_in_both_directions() {
         let (path, _) = temp_key("starts", 6);
         let key = open(&path);
-        let starts =
-            |origin: u32, cells: u64| -> Vec<u32> { key.starts_around(origin, cells).collect() };
-        assert_eq!(starts(2, 1), [1, 3, 0, 4, 5]);
-        assert_eq!(starts(3, 1), [2, 4, 1, 5, 0]);
-        assert_eq!(starts(0, 1), [1, 2, 3, 4, 5]);
-        assert_eq!(starts(5, 1), [4, 3, 2, 1, 0]);
-        // Only where the key has room for the whole message.
-        assert_eq!(starts(2, 3), [1, 3, 0]);
-        assert_eq!(starts(3, 3), [2, 1, 0]);
-        assert_eq!(starts(0, 6), [] as [u32; 0]);
-        assert_eq!(starts(1, 6), [0]);
-        assert_eq!(starts(0, 7), [] as [u32; 0]);
-        assert_eq!(starts(3, u64::from(u32::MAX)), [] as [u32; 0]);
-        assert_eq!(starts(3, u64::MAX), [] as [u32; 0]);
+        let around = |origin: u32| -> Vec<u32> { key.cells_around(origin).collect() };
+        assert_eq!(around(2), [1, 3, 0, 4, 5]);
+        assert_eq!(around(3), [2, 4, 1, 5, 0]);
+        assert_eq!(around(0), [1, 2, 3, 4, 5]);
+        assert_eq!(around(5), [4, 3, 2, 1, 0]);
         // An origin at the end of the key, or far past it.
-        assert_eq!(starts(6, 1), [5, 4, 3, 2, 1, 0]);
-        assert_eq!(starts(6, 5), [1, 0]);
-        assert_eq!(starts(u32::MAX, 2), [4, 3, 2, 1, 0]);
-        assert_eq!(starts(u32::MAX, 1), [5, 4, 3, 2, 1, 0]);
+        assert_eq!(around(6), [5, 4, 3, 2, 1, 0]);
+        assert_eq!(around(u32::MAX), [5, 4, 3, 2, 1, 0]);
 
         // A key smaller than a cell. (The key is closed first: an open one is
         // locked.)
         drop(key);
         std::fs::write(&path, [1u8; CELL_LEN - 1]).unwrap();
         let small = open(&path);
-        assert_eq!(small.starts_around(0, 1).count(), 0);
-        assert_eq!(small.starts_around(1, 1).count(), 0);
+        assert_eq!(small.cells_around(0).count(), 0);
+        assert_eq!(small.cells_around(1).count(), 0);
     }
 
     #[test]
@@ -902,16 +548,13 @@ mod tests {
         let destroyed = || open(&path).destroyed_cells().unwrap();
         assert_eq!(destroyed(), 0);
 
-        // A message in cells 1-3.
-        open(&path)
-            .destroy_message_pad(span(1, 2 * ONE_CELL + 1))
-            .unwrap();
+        spend(&mut open(&path), 1..4);
         assert_eq!(destroyed(), 3);
 
         // A cell that has only lost its MAC bytes counts. The partial cell at
         // the end doesn't, whatever it holds.
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[5 * CELL_LEN..5 * CELL_LEN + mac::KEY_LEN].fill(0);
+        bytes[5 * CELL_LEN..5 * CELL_LEN + MAC_KEY_LEN].fill(0);
         bytes[6 * CELL_LEN..].fill(0);
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(destroyed(), 4);
@@ -920,9 +563,9 @@ mod tests {
         // an export does.
         let mut key = open(&path);
         assert_eq!(key.destroyed_cells().unwrap(), 4);
-        key.file().rewind().unwrap();
+        key.pad.file.rewind().unwrap();
         let mut copy = Vec::new();
-        key.file().read_to_end(&mut copy).unwrap();
+        key.pad.file.read_to_end(&mut copy).unwrap();
         assert_eq!(copy, bytes);
         drop(key);
 
@@ -952,15 +595,5 @@ mod tests {
             assert_eq!(std::fs::read(&other).unwrap(), vec![0u8; len]);
         }
         assert!(destroy_key(Path::new("/nonexistent/key")).is_err());
-    }
-
-    #[test]
-    fn xor_round_trips() {
-        let pad = [0x5a, 0xff, 0x00, 0x13];
-        let mut data = *b"abcd";
-        xor_in_place(&mut data, &pad);
-        assert_ne!(&data, b"abcd");
-        xor_in_place(&mut data, &pad);
-        assert_eq!(&data, b"abcd");
     }
 }

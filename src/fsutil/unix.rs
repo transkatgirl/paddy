@@ -23,15 +23,6 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub fn open_or_create_private_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-}
-
 pub fn file_kind(file: &File) -> io::Result<FileKind> {
     let kind = file.metadata()?.file_type();
     Ok(if kind.is_file() {

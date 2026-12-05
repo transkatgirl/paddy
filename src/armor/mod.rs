@@ -12,7 +12,7 @@
 //! size streams a line at a time.
 //!
 //! The data is opaque here: a key as it is, or a message preceded by its
-//! format byte (see `message::Form`).
+//! format byte (see `commands::encrypt`).
 //!
 //! Only a leading `--- ` distinguishes a label from data (base64 has no
 //! spaces), and a paper block's body is all valid base64 characters. So the
@@ -24,7 +24,7 @@
 //!
 //! The commands that write a key block state it by default: nothing else
 //! detects a miscopied key. It is as random as the original, and most of a
-//! key has no part in any tag (see `message`), so messages would still
+//! key has no part in any tag (see `paddy_core`), so messages would still
 //! authenticate, and decrypt wrongly where the mistake is.
 //!
 //! A message block states it only on request: the tag already catches any
@@ -71,10 +71,11 @@ fn stated_checksum(line: &str) -> Option<u32> {
 
 /// Encodes `data` as a complete armored block, with a checksum line if
 /// `checksum`.
+#[cfg(test)]
 pub fn encode(kind: Armor, data: &[u8], checksum: bool) -> String {
     let block = Vec::with_capacity(data.len() * 4 / 3 + data.len() / LINE_BYTES + 128);
     let block = (|| -> io::Result<Vec<u8>> {
-        let mut writer = ArmorWriter::new(block, kind, checksum)?;
+        let mut writer = ArmorWriter::new(block, kind, checksum);
         writer.write_all(data)?;
         writer.finish()
     })()
@@ -82,30 +83,40 @@ pub fn encode(kind: Armor, data: &[u8], checksum: bool) -> String {
     String::from_utf8(block).expect("armor is ASCII")
 }
 
-/// Streaming armor encoder. Writes the BEGIN line on creation, and the last
-/// partial line, the checksum line (if any) and the END line on
-/// [`ArmorWriter::finish`].
+/// Streaming armor encoder. Writes the BEGIN line with the first of the
+/// data, and the last partial line, the checksum line (if any) and the END
+/// line on [`ArmorWriter::finish`]. Nothing is written before either.
 pub struct ArmorWriter<W: Write> {
     inner: W,
     label: Label,
+    /// Whether the BEGIN line has been written.
+    begun: bool,
     pending: Vec<u8>,
     /// Of the data so far. `None` if the block is to have no checksum line.
     checksum: Option<Crc32>,
 }
 
 impl<W: Write> ArmorWriter<W> {
-    pub fn new(mut inner: W, kind: Armor, checksum: bool) -> io::Result<Self> {
-        let label = kind.label();
-        writeln!(inner, "{}", label.begin())?;
-        Ok(ArmorWriter {
+    pub fn new(inner: W, kind: Armor, checksum: bool) -> Self {
+        ArmorWriter {
             inner,
-            label,
+            label: kind.label(),
+            begun: false,
             pending: Vec::with_capacity(LINE_BYTES),
             checksum: checksum.then(Crc32::default),
-        })
+        }
+    }
+
+    fn begin(&mut self) -> io::Result<()> {
+        if !self.begun {
+            writeln!(self.inner, "{}", self.label.begin())?;
+            self.begun = true;
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> io::Result<W> {
+        self.begin()?;
         if !self.pending.is_empty() {
             write_line(&mut self.inner, &self.pending)?;
         }
@@ -126,6 +137,7 @@ fn write_line(out: &mut impl Write, chunk: &[u8]) -> io::Result<()> {
 impl<W: Write> Write for ArmorWriter<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         let total = buf.len();
+        self.begin()?;
         // All of `buf` is consumed: written out, or kept in `pending`.
         if let Some(checksum) = &mut self.checksum {
             checksum.update(buf);
@@ -346,7 +358,7 @@ mod tests {
         let data = sample(10_007);
         for step in [1, 3, 47, 48, 49, 4096] {
             for checksum in [false, true] {
-                let mut writer = ArmorWriter::new(Vec::new(), Armor::Key, checksum).unwrap();
+                let mut writer = ArmorWriter::new(Vec::new(), Armor::Key, checksum);
                 for chunk in data.chunks(step) {
                     writer.write_all(chunk).unwrap();
                 }

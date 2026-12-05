@@ -23,7 +23,7 @@ pub fn export_key(src: &Path, dest: &Path, armored: bool, checksum: bool) -> Res
     let mut copy = begin_export(dest)?;
     let mut key = KeyFile::open_read_only(src)?;
     let destroyed = key.destroyed_cells()?;
-    copy_key(key.file(), &mut copy, armored, checksum)?;
+    copy_key(&mut key.pad.file, &mut copy, armored, checksum)?;
     copy.persist()?;
     Ok(destroyed)
 }
@@ -44,13 +44,13 @@ pub fn begin_export(dest: &Path) -> Result<TempFile> {
 /// `checksum` applies only to an armored copy.
 ///
 /// `src` is an open file, not a path: a key is read only through the handle
-/// that holds its lock (see [`TempFile`] and [`KeyFile::file`]).
+/// that holds its lock (see [`TempFile`] and [`KeyFile`]).
 pub fn copy_key(src: &mut File, copy: &mut TempFile, armored: bool, checksum: bool) -> Result<()> {
     src.rewind().context("could not read the key")?;
     let mut input = BufReader::new(src);
     let mut out = BufWriter::new(copy.file());
     if armored {
-        let mut armored = ArmorWriter::new(out, Armor::Key, checksum)?;
+        let mut armored = ArmorWriter::new(out, Armor::Key, checksum);
         io::copy(&mut input, &mut armored)?;
         armored.finish()?;
     } else {
@@ -160,7 +160,7 @@ fn check_source(file: &File, src: &Path, armored: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::MAX_KEY_LEN;
+    use crate::pad::MAX_KEY_LEN;
     use crate::testutil::{random_file, temp_path};
 
     /// Rejected by size alone: no temporary file is created beside `dest`.

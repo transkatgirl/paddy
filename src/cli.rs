@@ -1,4 +1,4 @@
-use crate::message::{CELL_LEN, MAX_KEY_LEN};
+use crate::pad::{CELL_LEN, MAX_KEY_LEN};
 use crate::store::{KeyKind, KeyRef, Name};
 use crate::units::{parse_nonzero_size, parse_size};
 use clap::{Args, Parser, Subcommand};
@@ -84,10 +84,12 @@ Locking:
   A filesystem without file locking gives no such protection: run one command
   at a time there.
 
-Crash recovery:
-  An interrupted command (Ctrl-C, a crash, a power failure) leaves no pad
-  that can be used twice, and can be run again. See the help of encrypt,
-  decrypt and generate for what an interrupted run leaves behind.";
+Interruptions:
+  Ctrl-C stops encrypt and decrypt at once only while nothing would be lost.
+  Once a message's pad is being erased or its data written, the command
+  finishes first. A command that is killed, or cut off by a crash or a power
+  failure, leaves no pad that can be used twice. See the help of encrypt,
+  decrypt and generate for what such a run leaves behind.";
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
@@ -144,8 +146,8 @@ pub enum Command {
     ///
     /// Checks the message's tag against the receiving key KEY, and refuses a
     /// message that fails: nothing is output, and no pad or offset changes.
-    /// Otherwise writes the data, moves the key's stored offset forward to the
-    /// end of the message, and erases the message's pad from the key file. A
+    /// Otherwise writes the data, erases the message's pad from the key file,
+    /// and moves the key's stored offset forward to the end of the message. A
     /// message can therefore be decrypted only once: keep the output.
     #[command(verbatim_doc_comment, after_long_help = DECRYPT_AFTER_HELP)]
     Decrypt(DecryptArgs),
@@ -193,12 +195,16 @@ Padding:
   length and the tag. --padding rounds it up to a multiple that you choose.
 
 If encrypt is interrupted:
-  Run it again. The offset is recorded before the pad is erased, and the pad
-  is erased before the message is written, so no pad is used twice. An
-  interrupted run may have used up pad without writing a message. The
-  receiver is then warned of a gap when they decrypt the next message. If
-  that message is sequential, it isn't where the receiver expects it: they
-  need --full-scan, or an unordered message from you first.
+  Ctrl-C stops encrypt at once until it starts to erase the pad, and nothing
+  has changed. From then on encrypt finishes first, and the message is
+  written: stopping there would cost the pad and the message.
+
+  A run that is killed, or cut off by a crash or a power failure, may have
+  erased pad without writing the whole message or recording the new offset.
+  No pad is used twice: a run that would use pad that is erased is refused,
+  and names the --offset to continue from. A sequential message is then not
+  where the receiver expects it: they need --full-scan, or an unordered
+  message from you first.
 
   With a key file, give the same --offset again. If encrypt reports that the
   pad there is erased, the run got that far: continue from a later offset.";
@@ -218,9 +224,6 @@ Sequential messages:
   an unordered message from the sender puts the key back in step, and so does
   --full-scan. --offset decrypts one message at an offset that you know.
 
-  When a message starts past the stored offset and there is unused pad in
-  between, decrypt warns that earlier messages have not arrived.
-
 Paper messages:
   Type the block in as it is written: each line on a line of its own, with
   the dashes (or spaces) between its groups. Case doesn't matter, O is read
@@ -236,13 +239,20 @@ Paper messages:
   message is authenticated, so correct them and try again.
 
 If decrypt is interrupted:
-  Decrypt the message again. If the stored offset has moved past a sequential
+  Ctrl-C stops decrypt at once until it starts to write the data, and nothing
+  has changed. From then on decrypt finishes first: it writes the data,
+  erases the pad and moves the stored offset. It also finishes once it starts
+  to erase what an earlier run left of a message's pad (see below).
+
+  After a run that is killed, or cut off by a crash or a power failure,
+  decrypt the message again. If the stored offset has moved past a sequential
   message, give its --offset or use --full-scan. Then either:
 
   - The message decrypts again. The first run had not begun to erase its pad.
   - The message is refused because its pad has been erased. The first run
     wrote its output and was interrupted while erasing, and this run erases
-    what was left.";
+    what was left. The stored offset may not have moved: the next sequential
+    message then needs --offset or --full-scan.";
 
 #[derive(Subcommand, Debug)]
 pub enum ContactsCmd {
@@ -529,6 +539,10 @@ pub struct EncryptArgs {
     pub key: KeyRef,
 
     /// File to encrypt [default: stdin]
+    ///
+    /// A file is read as it is encrypted, so it can be larger than memory.
+    /// Standard input is read into memory first.
+    #[arg(verbatim_doc_comment)]
     pub input: Option<PathBuf>,
 
     /// Write a PADDY MESSAGE block: base64 text
@@ -597,6 +611,11 @@ pub struct DecryptArgs {
     pub key: KeyRef,
 
     /// File to decrypt [default: stdin]
+    ///
+    /// A binary message in a file is read as it is decrypted, so it can be
+    /// larger than memory. Standard input and a block of text are read into
+    /// memory first.
+    #[arg(verbatim_doc_comment)]
     pub input: Option<PathBuf>,
 
     /// Decrypt a sequential message at this byte offset

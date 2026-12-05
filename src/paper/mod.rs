@@ -23,8 +23,8 @@
 //! read as one): `line` relies on the group boundaries to confine a dropped
 //! or added character to its group.
 //!
-//! The message is opaque here: a sealed message preceded by its format byte
-//! (see `message::Form`). The parity is computed from it as sent, which is
+//! The message is opaque here: a binary message preceded by its format byte
+//! (see `commands::encrypt`). The parity is computed from it as sent, which is
 //! public, so it reveals nothing that the message doesn't.
 //!
 //! # Reading

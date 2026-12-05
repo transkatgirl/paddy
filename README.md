@@ -458,8 +458,7 @@ It has limits:
 - **A binary message doesn't say that it is sequential.** The receiver has to
   know, and give `--sequential`.
 
-The two formats can be mixed on one key, and `decrypt` warns when a message
-arrives before ones that were sent earlier.
+The two formats can be mixed on one key.
 
 ### Authentication is bounded
 

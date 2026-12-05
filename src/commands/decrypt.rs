@@ -1,13 +1,16 @@
-use super::crypt::{Output, ResolvedKey, read_input};
+use super::crypt::{Input, Output, ResolvedKey, format_of};
 use crate::armor;
 use crate::cli::DecryptArgs;
+use crate::fsutil::read_full;
+use crate::interrupt;
 use crate::label::{self, Armor, Label};
-use crate::message::{self, Format, Placed, Span, Unplaced, cell_offset};
-use crate::pad::{Destroyed, KeyFile, MessagePad, NoRoom, xor_in_place};
+use crate::pad::{KeyFile, NoRoom, cell_offset, erased_at};
 use crate::paper::Paper;
 use crate::store::KeyKind;
-use crate::ui::{self, plural};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::ui;
+use anyhow::{Result, anyhow, bail};
+use paddy_core::{Error, Format};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 const NOT_AUTHENTIC: &str = "it was modified or truncated, or doesn't match this key and offset";
 
@@ -23,29 +26,76 @@ fn resync_hint(full_scan: bool) -> &'static str {
     }
 }
 
+/// The format that a text block states: `code` is the first byte of its
+/// contents, if it has any (see `paddy_core::Format`).
+///
+/// The code is untrusted, and only selects how the message is read: the tag
+/// covers the format, so a message read as the wrong one fails
+/// authentication.
+fn stated_by(code: Option<u8>) -> Result<Format> {
+    let Some(code) = code else {
+        bail!("the block is empty");
+    };
+    let Some(format) = Format::from_code(code) else {
+        bail!(
+            "message doesn't state its format: its first byte is {code}, not {unordered} \
+             (unordered) or {sequential} (sequential)",
+            unordered = Format::Unordered as u8,
+            sequential = Format::Sequential as u8,
+        );
+    };
+    Ok(format)
+}
+
 /// The decoded input to `decrypt`.
 struct Received {
-    /// From a block: the format code, then the sealed message (see
-    /// [`Received::message`]). Otherwise the sealed message alone. A paper
-    /// block yields only its most likely reading; no alternatives are tried.
-    contents: Vec<u8>,
+    /// The message. From a block it is in memory, without the format's code
+    /// that preceded it (see `code`). Otherwise it is the input as it came:
+    /// a file is read as it is needed, so that it needn't fit in memory.
+    ///
+    /// A paper block yields only its most likely reading; no alternatives
+    /// are tried.
+    contents: Input,
     paper: Option<Paper>,
+    /// The first byte of a block's contents, if it has any: the code of the
+    /// message's format (see [`Received::format`]).
+    code: Option<u8>,
     /// `None` if the input had no block (see [`label::find_block`]) and is
     /// taken as a raw message.
     block: Option<Label>,
 }
 
 impl Received {
-    /// Returns the message's format and the sealed message. A block states
-    /// the format in its first byte (see [`Format::stated_in`]); raw input
-    /// has the one the command line implies (`wants_sequential`).
+    /// Returns the message's format. A block states it in its first byte
+    /// (see [`stated_by`]); raw input has the one the command line implies
+    /// (`wants_sequential`).
     ///
-    /// Errors if a block is empty or its first byte isn't a format code.
-    fn message(&self, wants_sequential: bool) -> Result<(Format, &[u8])> {
+    /// Errors if a block is empty or its first byte isn't a format's code.
+    fn format(&self, wants_sequential: bool) -> Result<Format> {
         match self.block {
-            Some(_) => Format::stated_in(&self.contents),
-            None => Ok((Format::sequential_if(wants_sequential), &self.contents)),
+            None => Ok(format_of(wants_sequential)),
+            Some(_) => stated_by(self.code),
         }
+    }
+
+    /// The offset that an unordered message states, if the message is long
+    /// enough to state one.
+    fn stated_offset(&mut self) -> Result<Option<u32>> {
+        let mut offset = [0u8; 4];
+        let contents = &mut self.contents;
+        let read = contents
+            .rewind()
+            .and_then(|()| read_full(contents, &mut offset));
+        let read = read.map_err(|e| self.contents.error(e))?;
+        Ok(Format::Unordered.stated_offset(&offset[..read]))
+    }
+
+    /// `error`, for a message that couldn't be authenticated, with the
+    /// misreading hints. They go with any such error, not only a bad tag:
+    /// misread paper or unlabelled text is as likely to fail on its format
+    /// byte, its length or its stated offset.
+    fn unauthenticated(&mut self, error: anyhow::Error) -> anyhow::Error {
+        anyhow!("{error:#}{}{}", self.suspicion(), self.unlabelled_text())
     }
 
     /// Error-message suffix for an unauthenticated message read from paper
@@ -62,12 +112,9 @@ impl Received {
     /// line. Empty otherwise.
     ///
     /// A diagnostic only, never grounds for refusal: the tag alone decides.
-    fn unlabelled_text(&self) -> String {
-        let is_text = |text: &str| {
-            let laid_out = |c: char| !c.is_control() || c.is_whitespace();
-            !text.trim().is_empty() && text.chars().all(laid_out)
-        };
-        if self.block.is_some() || !std::str::from_utf8(&self.contents).is_ok_and(is_text) {
+    fn unlabelled_text(&mut self) -> String {
+        // Input that can't be read now isn't said to be anything.
+        if self.block.is_some() || !is_text(&mut self.contents).unwrap_or(false) {
             return String::new();
         }
         format!(
@@ -78,33 +125,69 @@ impl Received {
     }
 }
 
+/// Whether `input` starts as text: UTF-8 with no control characters but
+/// whitespace, and with more to it than whitespace. Only as much as
+/// [`label::find_block`] searches is looked at, as the input needn't fit in
+/// memory.
+fn is_text(input: &mut Input) -> io::Result<bool> {
+    input.rewind()?;
+    let mut start = vec![0u8; label::BLOCK_SEARCH_LEN];
+    let read = read_full(input, &mut start)?;
+    let text = match std::str::from_utf8(&start[..read]) {
+        Ok(text) => text,
+        // A character that goes on past what is looked at.
+        Err(e) if e.error_len().is_none() && read == start.len() => {
+            std::str::from_utf8(&start[..e.valid_up_to()]).expect("this much is valid")
+        }
+        Err(_) => return Ok(false),
+    };
+    let laid_out = |c: char| !c.is_control() || c.is_whitespace();
+    Ok(text.chars().all(laid_out) && !text.trim().is_empty())
+}
+
 /// Decodes `input` from a block, if it has one (see [`label::find_block`]);
-/// otherwise takes it as a raw message.
-fn receive(input: Vec<u8>) -> Result<Received> {
-    let Some((label, line_no, rest)) = label::find_block(&input) else {
+/// otherwise takes it as a raw message, without reading the rest of it.
+fn receive(mut input: Input) -> Result<Received> {
+    // As much as [`label::find_block`] looks at.
+    let mut head = vec![0; label::BLOCK_SEARCH_LEN + 1];
+    let read = read_full(&mut input, &mut head).map_err(|e| input.error(e))?;
+    head.truncate(read);
+    let Some((label, line_no, rest)) = label::find_block(&head) else {
         return Ok(Received {
             contents: input,
             paper: None,
+            code: None,
             block: None,
         });
     };
-    let (contents, paper) = match label {
+    // The block goes on from the end of its BEGIN line. It is decoded into
+    // memory: the message in it has to be read more than once.
+    let body = (head.len() - rest.len()) as u64;
+    let sought = input.seek(SeekFrom::Start(body));
+    sought.map_err(|e| input.error(e))?;
+    let (mut contents, paper) = match label {
         Label::Paper => {
-            let paper = Paper::read(rest, line_no)?;
+            let mut text = Vec::new();
+            let read = input.read_to_end(&mut text);
+            read.map_err(|e| input.error(e))?;
+            let paper = Paper::read(&text, line_no)?;
             (paper.message().to_vec(), Some(paper))
         }
         Label::Armor(Armor::Message) => {
             let mut contents = Vec::new();
             // Whether the block had a checksum (the return value) is
             // ignored: the tag authenticates the message either way.
-            armor::decode_body(Armor::Message, rest, line_no, &mut contents)?;
+            let body = BufReader::new(&mut input);
+            armor::decode_body(Armor::Message, body, line_no, &mut contents)?;
             (contents, None)
         }
         Label::Armor(Armor::Key) => bail!("input is a {label} block, not a message"),
     };
+    let code = (!contents.is_empty()).then(|| contents.remove(0));
     Ok(Received {
-        contents,
+        contents: Input::memory(contents),
         paper,
+        code,
         block: Some(label),
     })
 }
@@ -127,19 +210,22 @@ impl Start {
     }
 }
 
-/// Why a message can't be decrypted at the cell where [`try_at`] tried it. It
-/// may still be authentic elsewhere in the key.
+/// Why a message wasn't decrypted at the cell where [`try_at`] tried
+/// it. Nothing has been written, and no pad that could be used has been
+/// erased. But for [`Refusal::TooShort`] it may still be authentic elsewhere
+/// in the key.
 enum Refusal {
-    /// It would run past the end of the largest possible key. The error is
-    /// from [`Span::new`].
-    PastAnyKey(anyhow::Error),
+    /// Shorter than an empty message.
+    TooShort {
+        len: u64,
+        min: u64,
+    },
     NoRoom(NoRoom),
-    /// The first cell of this span is destroyed, and with it the MAC key, so
-    /// the tag can't be checked. (A message that authenticates but has lost
-    /// later pad is an error instead: see [`decrypted_before_error`].)
-    PadGone(Span),
-    /// The MAC key is intact and the tag doesn't verify, whatever the state
-    /// of the rest of the pad.
+    /// The cell is erased, and with it the MAC key, so the tag can't be
+    /// checked. What an interrupted erasure had left of the cells that the
+    /// message would use is erased now (see `paddy_core::Error`).
+    PadGone(u32),
+    /// The MAC key is there and the tag doesn't verify.
     NotAuthentic,
 }
 
@@ -148,9 +234,10 @@ impl Refusal {
     /// `full_scan` it goes into the warning that precedes the scan (see
     /// [`find_authentic`]), so the `--full-scan` hint is left out.
     fn into_error(self, start: Start, full_scan: bool) -> anyhow::Error {
-        let destroyed = |span: Span| Destroyed { cell: span.cell() };
         match (self, start) {
-            (Refusal::PastAnyKey(past), _) => past,
+            (Refusal::TooShort { len, min }, _) => {
+                anyhow!("message is too short: {len} bytes, and the shortest is {min}")
+            }
 
             (Refusal::NoRoom(no_room), Start::Expected(_)) if no_room.remaining.is_some() => {
                 let scan = if full_scan { "" } else { " or --full-scan" };
@@ -165,19 +252,18 @@ impl Refusal {
             // is `None`): the record is at fault there, not the message.
             (Refusal::NoRoom(no_room), _) => no_room.into(),
 
-            // Pad is only destroyed behind the receiver's place, never at it.
-            (Refusal::PadGone(span), Start::Expected(_)) => anyhow!(
+            (Refusal::PadGone(cell), Start::Expected(_)) => anyhow!(
                 "{destroyed}, and that is where the next sequential message is expected, so \
                  this key has lost its place: {hint}",
-                destroyed = destroyed(span),
+                destroyed = erased_at(cell),
                 hint = resync_hint(full_scan),
             ),
             // Can't claim it was decrypted before: with the MAC key gone, a
             // replay is indistinguishable from junk or a forgery.
-            (Refusal::PadGone(span), Start::Stated(_)) => anyhow!(
+            (Refusal::PadGone(cell), Start::Stated(_)) => anyhow!(
                 "{destroyed}, so this message can't be authenticated or decrypted. If it is \
                  authentic, it or a copy of it was decrypted before, which erased the pad",
-                destroyed = destroyed(span),
+                destroyed = erased_at(cell),
             ),
 
             (Refusal::NotAuthentic, Start::Expected(cell)) => anyhow!(
@@ -194,53 +280,44 @@ impl Refusal {
     }
 }
 
-fn decrypt_body(placed: &Placed, pad: MessagePad) -> Vec<u8> {
-    let mut body = placed.ciphertext().to_vec();
-    xor_in_place(&mut body, &pad.body);
-    body
+/// A message that is being tried in a key.
+struct Attempt<'a> {
+    /// The key. Its pad's offset is the receiver's place (see [`run`]),
+    /// wherever the message is tried.
+    key: KeyFile,
+    format: Format,
+    /// What the message is read from, each time that it is tried.
+    message: &'a mut Input,
+    output: Output,
 }
-
-/// An authenticated message, placed where it is authentic, with its pad.
-type Found<'a> = (Placed<'a>, MessagePad);
 
 /// The error for a message that couldn't be authenticated (see [`Refusal`]
 /// and [`not_found`]). A distinct type so that [`run`] adds its misreading
 /// hints to this and not to the other errors of [`find_authentic`]: an
-/// unreadable key, or an authentic message that was decrypted before.
+/// unreadable key, or an authentic message that can't be decrypted.
 struct Unauthenticated(anyhow::Error);
 
 /// Decrypts a message:
 ///
-/// 1. Decode the input and split the message, which gives the cell to try
-///    first: the one an unordered message states, else `--offset`, else the
+/// 1. Decode the input, which gives the cell to try the message at first:
+///    the one an unordered message states, else `--offset`, else the
 ///    recorded place (stored keys only).
-/// 2. Authenticate it (see [`find_authentic`]). Until then nothing in it is
-///    trusted, decrypted or output, and the record and all usable pad are
-///    left untouched.
-/// 3. Decrypt and write the output, advance the record, destroy the pad, in
-///    that order.
+/// 2. Decrypt it there (see [`find_authentic`]), which authenticates it,
+///    writes its data, and only then erases its pad (see
+///    `paddy_core::Pad::decrypt`). A message that isn't authentic changes
+///    nothing that could be used: at most, what an interrupted erasure had
+///    left of the cells that it names is erased.
+/// 3. Record the new place.
 pub fn run(args: DecryptArgs) -> Result<()> {
     let key = ResolvedKey::resolve(args.key, KeyKind::Recv)?;
     // `--offset`, as a cell number.
     let given = args.offset;
-    let input = read_input(args.input.as_deref())?;
-    let received = receive(input)?;
-
-    // Adds the misreading hints to any error for a message that couldn't be
-    // authenticated, not only a bad tag: misread paper or unlabelled text is
-    // as likely to fail on its format byte, its length or its stated offset.
-    let unauthenticated = |error: anyhow::Error| {
-        anyhow!(
-            "{error:#}{}{}",
-            received.suspicion(),
-            received.unlabelled_text()
-        )
-    };
+    let mut received = receive(Input::open(args.input.as_deref())?)?;
 
     let wants_sequential = args.sequential || given.is_some();
-    let (format, sealed) = received
-        .message(wants_sequential)
-        .map_err(unauthenticated)?;
+    let format = received
+        .format(wants_sequential)
+        .map_err(|error| received.unauthenticated(error))?;
     if let Some(label) = received.block
         && format == Format::Unordered
         && wants_sequential
@@ -255,74 +332,80 @@ pub fn run(args: DecryptArgs) -> Result<()> {
         .as_ref()
         .map(|(keys, name)| keys.get(KeyKind::Recv, name).unwrap_or(0));
 
-    let split = match format {
-        Format::Unordered => {
-            Unplaced::unordered(sealed).map(|(unplaced, cell)| (unplaced, Start::Stated(cell)))
-        }
-        Format::Sequential => {
-            let start = match (given, place) {
-                (Some(cell), _) => Start::Stated(cell),
-                (None, Some(cell)) => Start::Expected(cell),
-                (None, None) => bail!(
-                    "a key file has no record of what has been received, so a sequential \
-                     message needs --offset (0 for the first message sent with the key). With \
-                     --full-scan, that is only where the search starts. Import the key to have \
-                     its offset tracked"
-                ),
-            };
-            Unplaced::sequential(sealed).map(|unplaced| (unplaced, start))
-        }
+    let start = match format {
+        // A message that is too short to state an offset is refused for
+        // that, wherever it is tried.
+        Format::Unordered => Start::Stated(received.stated_offset()?.unwrap_or(0)),
+        Format::Sequential => match (given, place) {
+            (Some(cell), _) => Start::Stated(cell),
+            (None, Some(cell)) => Start::Expected(cell),
+            (None, None) => bail!(
+                "a key file has no record of what has been received, so a sequential \
+                 message needs --offset (0 for the first message sent with the key). With \
+                 --full-scan, that is only where the search starts. Import the key to have \
+                 its offset tracked"
+            ),
+        },
     };
-    let (unplaced, start) = split.map_err(unauthenticated)?;
-    // Stays open, and so locked, until the pad is destroyed.
+
+    // Stays open, and so locked, until the pad is erased. Its pad's offset
+    // is the place on record, which `paddy_core` moves past a message whose
+    // pad is spent. A key file has no place, and its offset isn't looked at.
     let mut key_file = KeyFile::open(&key.path)?;
-    let (placed, pad) = find_authentic(&mut key_file, &unplaced, start, args.full_scan)?
-        .map_err(|Unauthenticated(error)| unauthenticated(error))?;
-    let span = placed.span();
-
-    let body = decrypt_body(&placed, pad);
-    let data = message::parse_body(&body)?;
-
-    // Intact pad between the place and this message was spent on messages
-    // that haven't arrived (the sender uses pad in order). The place is about
-    // to move past it, so this is the last chance to warn.
-    if let Some(place) = place
-        && let Some(missing) = missing_before(&mut key_file, place, span.cell())?
-    {
-        ui::warn(missing);
+    key_file.pad.offset = place.unwrap_or(0);
+    // Opened now, so that a path that can't be written to is refused before
+    // the message is read through, at every offset with `--full-scan`.
+    // Written to when `paddy_core` first writes to it, which is once the
+    // message is authentic and before its pad is erased, so that a failed
+    // write can be retried. Synced (`secret`), as the pad is about to go.
+    let output = Output::open(args.output.as_deref(), true, &key_file)?;
+    // Written over while it is read, the message would be lost.
+    if output.replaces(&received.contents) {
+        received.contents.load()?;
     }
+    let mut attempt = Attempt {
+        key: key_file,
+        format,
+        message: &mut received.contents,
+        output,
+    };
+    let found = find_authentic(&mut attempt, start, args.full_scan);
 
-    // Write the output before advancing the record or destroying the pad, so
-    // that a failed write can be retried. Synced (`secret`), as the pad is
-    // about to go.
-    Output::open(args.output.as_deref(), true, &key_file)?.write(data)?;
-
-    // Moves the place to just past this message, unless it is already
-    // further on. This is how an unordered message, or one that `--full-scan`
-    // found, resynchronizes a receiver that fell behind the sender.
-    if let Some((keys, name)) = &mut record {
-        keys.advance(KeyKind::Recv, name, span.end_cell())?;
+    // The place has moved to just past this message if its pad is spent,
+    // unless it was already further on. This is how an unordered message,
+    // or one that `--full-scan` found, resynchronizes a receiver that fell
+    // behind the sender. It moves even if the pad couldn't be erased: the
+    // data is out, and the sender's next message starts after this one.
+    let next = attempt.key.pad.offset;
+    let recorded = match &mut record {
+        Some((keys, name)) if Some(next) != place => keys.advance(KeyKind::Recv, name, next),
+        _ => Ok(()),
+    };
+    // Closes the key and the output, and lets go of the message.
+    drop(attempt);
+    let found = found
+        .and_then(|found| found.map_err(|Unauthenticated(error)| received.unauthenticated(error)));
+    // Where the next sequential message is expected, if the sender has sent
+    // none since this one.
+    let expected = cell_offset(next);
+    match (found, recorded) {
+        (found, Ok(())) => found,
+        (Ok(()), Err(unrecorded)) => Err(unrecorded.context(format!(
+            "the message was decrypted, but this key's new offset could not be recorded: the \
+             next sequential message needs --offset {expected}"
+        ))),
+        // The place only moves past a message that is authentic, so this is
+        // one whose pad is spent and that failed all the same: say both.
+        (Err(failed), Err(unrecorded)) => Err(anyhow!(
+            "{failed:#}. Nor could this key's new offset be recorded ({unrecorded:#}): the next \
+             sequential message needs --offset {expected}"
+        )),
     }
-
-    // Destroy the pad last, so that the record never points at destroyed
-    // pad. A crash between the two leaves the pad intact behind the record:
-    // decrypting the message again (a sequential one with `--offset` or
-    // `--full-scan`) destroys it.
-    key_file.destroy_message_pad(span).with_context(|| {
-        format!(
-            "the message was decrypted, but the pad that it used in {} could not be erased \
-             (decrypting the message again finishes erasing it)",
-            key_file.path().display()
-        )
-    })?;
-    drop(record);
-
-    Ok(())
 }
 
-/// Authenticates `message` at `start` (see [`try_at`]) and returns it placed
-/// there with its pad. With `full_scan`, a message refused there is then
-/// tried at every other cell (see [`scan`]), after a warning.
+/// Decrypts the message at `start` (see [`try_at`]). With `full_scan`, a
+/// message refused there is then tried at every other cell (see [`scan`]),
+/// after a warning.
 ///
 /// Without `full_scan` the tag is checked against at most one MAC key, so a
 /// forgery gets one attempt (see "Authentication is bounded" in the README). A
@@ -330,23 +413,20 @@ pub fn run(args: DecryptArgs) -> Result<()> {
 /// on the message's length, which a forger chooses.
 ///
 /// The inner `Err` is a message that couldn't be authenticated. The outer
-/// one is anything else: an unreadable key, or an authentic message whose
-/// pad is partly destroyed.
-fn find_authentic<'a>(
-    key: &mut KeyFile,
-    message: &Unplaced<'a>,
+/// one is anything else (see [`try_at`]).
+fn find_authentic(
+    attempt: &mut Attempt<'_>,
     start: Start,
     full_scan: bool,
-) -> Result<Result<Found<'a>, Unauthenticated>> {
+) -> Result<Result<(), Unauthenticated>> {
     let origin = start.cell();
-    let refusal = match try_at(key, message, origin)? {
-        Ok(found) => return Ok(Ok(found)),
+    let refusal = match try_at(attempt, origin)? {
+        Ok(()) => return Ok(Ok(())),
         Err(refusal) => refusal,
     };
-    let cleanup = finish_destroying(key, &refusal);
+    let pointless = matches!(refusal, Refusal::TooShort { .. });
     let error = refusal.into_error(start, full_scan);
-    let error = anyhow!("{error:#}{cleanup}");
-    if !full_scan {
+    if !full_scan || pointless {
         return Ok(Err(Unauthenticated(error)));
     }
 
@@ -355,78 +435,97 @@ fn find_authentic<'a>(
          it at every other offset that still has its pad, the nearest first",
         origin = cell_offset(origin),
     ));
-    match scan(key, message, origin)? {
-        Ok((placed, pad)) => {
+    match scan(attempt, origin)? {
+        Ok(found) => {
             ui::warn(format!(
-                "this message is authentic at offset {found}, not at offset {origin}: it is \
+                "this message is authentic at offset {found}, not at offset {origin}: it was \
                  decrypted there",
-                found = placed.span().offset(),
+                found = cell_offset(found),
                 origin = cell_offset(origin),
             ));
-            Ok(Ok((placed, pad)))
+            Ok(Ok(()))
         }
         // The first refusal isn't repeated: it was in the warning.
         Err(not_found) => Ok(Err(not_found)),
     }
 }
 
-/// Finishes what an interrupted [`KeyFile::destroy_message_pad`] may have
-/// left, for a message refused with [`Refusal::PadGone`] where it was tried
-/// first: zeroes the cells of its span that have already lost their MAC
-/// bytes. Returns the [`cleanup_note`]. Does nothing for any other refusal.
+/// Tries the message at `cell`: if it is authentic there, writes its data and
+/// erases its pad. Every attempt goes through here.
 ///
-/// Safe for an unauthenticated message: it removes no usable pad (see
-/// [`KeyFile::zero_half_destroyed_cells`]). Not done during [`scan`], which
-/// writes nothing to cells where the message isn't authentic.
-fn finish_destroying(key: &mut KeyFile, refusal: &Refusal) -> String {
-    let Refusal::PadGone(span) = refusal else {
-        return String::new();
-    };
-    let finished = key.zero_half_destroyed_cells(*span).map(|cells| cells > 0);
-    cleanup_note(finished)
-}
-
-/// Tries `message` at `cell`: returns it placed there with its pad if it is
-/// authentic there. Every attempt goes through here. Only the MAC key is read
-/// (see [`KeyFile::surviving_mac_key`]) until the tag has verified.
+/// An unordered message is tried here whatever offset it states, which is no
+/// part of what makes it authentic: its tag covers the cell where it is
+/// tried.
 ///
-/// The inner `Err` (see [`Refusal`]) writes nothing to the key, and the
-/// message may be authentic elsewhere. The outer `Err` is an unreadable key,
-/// or a message that is authentic here but has lost part of its pad: it was
-/// decrypted before, so the rest of that pad is destroyed, which its tag
-/// justifies (see [`decrypted_before_error`]).
-fn try_at<'a>(
-    key: &mut KeyFile,
-    message: &Unplaced<'a>,
-    cell: u32,
-) -> Result<Result<Found<'a>, Refusal>> {
-    let placed = match message.at(cell) {
-        Ok(placed) => placed,
-        Err(past) => return Ok(Err(Refusal::PastAnyKey(past))),
-    };
-    let span = placed.span();
-    if let Err(no_room) = key.room_for(span) {
-        return Ok(Err(Refusal::NoRoom(no_room)));
-    }
-    let Some(mac_key) = key.surviving_mac_key(span)? else {
-        return Ok(Err(Refusal::PadGone(span)));
+/// The inner `Err` (see [`Refusal`]) has changed no pad that could be used.
+/// The outer one is a message that is authentic here and can't be decrypted,
+/// or a failure to read the key, erase the pad or write the data.
+fn try_at(attempt: &mut Attempt<'_>, cell: u32) -> Result<Result<(), Refusal>> {
+    let sought = attempt.message.rewind();
+    sought.map_err(|e| attempt.message.error(e))?;
+    let (message, output) = (&mut *attempt.message, &mut attempt.output);
+    let pad = &mut attempt.key.pad;
+    // Ctrl-C is put off from the first write to the output (see `Output`),
+    // which comes before the pad is erased. A message that was decrypted
+    // before has its pad erased with nothing written, so it is put off from
+    // there too: stopping partway would leave the stored offset behind pad
+    // that is erased.
+    let decrypted = pad.decrypt_with(Some(cell), message, output, attempt.format, interrupt::hold);
+    let Err(error) = decrypted else {
+        return Ok(Ok(()));
     };
 
-    // Authenticate before decrypting or changing any state: otherwise junk
-    // input could advance the stored offset or destroy pad.
-    if !placed.is_authentic(&mac_key) {
-        return Ok(Err(Refusal::NotAuthentic));
-    }
-    match key.read_message_pad(span)? {
-        Ok(pad) => Ok(Ok((placed, pad))),
-        // Authentic, with a later cell destroyed: an interrupted destruction.
-        // At least the MAC key is left to destroy, hence always `true`.
-        Err(destroyed) => {
-            let finished = key.destroy_message_pad(span).map(|()| true);
-            let cleanup = cleanup_note(finished);
-            Err(decrypted_before_error(span.cell(), &destroyed, &cleanup))
+    let key = &attempt.key;
+    let refusal = match error {
+        Error::NotAuthentic => Refusal::NotAuthentic,
+        Error::TooShort { len, min } => Refusal::TooShort { len, min },
+        Error::NoRoom {
+            cell,
+            cells,
+            pad_cells,
+        } => Refusal::NoRoom(key.no_room(cell, cells, pad_cells)),
+        Error::Erased { cell } => Refusal::PadGone(cell),
+
+        // Its MAC key is there and its tag verified. No `--full-scan`
+        // hint: the tag covers the offset, so there is nowhere else to
+        // look.
+        Error::AlreadyDecrypted { cell: gone } => bail!(
+            "this message is authentic at offset {offset}, but {destroyed}, so it can't be \
+             decrypted: it or a copy of it was decrypted before, which erased the pad. An \
+             earlier run was interrupted while erasing the pad there, and what was left of \
+             it has now been erased",
+            offset = cell_offset(cell),
+            destroyed = erased_at(gone),
+        ),
+        Error::BadLength { stated, held } => bail!(
+            "this message is authentic, but it is shorter than the data length it states \
+             ({held} of {stated} bytes): its sender made it wrongly"
+        ),
+        // Nothing is erased yet.
+        Error::Output(e) => return Err(attempt.output.error(e)),
+        Error::Input(e) => return Err(attempt.message.error(e)),
+        // Only a file can: what is in memory reads the same twice.
+        Error::Changed => bail!(
+            "the message changed while it was being decrypted, so the data that was \
+             written is not authentic. No pad was erased: decrypt the message again"
+        ),
+        Error::Erase(e) => {
+            return Err(anyhow!(e).context(format!(
+                "the message was decrypted, but the pad that it used in {} could not be \
+                 erased (decrypting the message again finishes erasing it)",
+                key.path().display()
+            )));
         }
-    }
+        // Also pad that an interrupted erasure had left, and that
+        // couldn't be erased.
+        Error::Pad(e) => {
+            return Err(
+                anyhow!(e).context(format!("could not access key {}", key.path().display()))
+            );
+        }
+        other => return Err(anyhow!(other)),
+    };
+    Ok(Err(refusal))
 }
 
 /// The error for a message that [`scan`] didn't find, having checked its tag
@@ -441,102 +540,65 @@ fn not_found(tried: u64) -> Unauthenticated {
     Unauthenticated(anyhow!("--full-scan did not find this message: {why}"))
 }
 
-/// `--full-scan`: tries `message` (see [`try_at`]) at every cell but `origin`
-/// where the key has room for it, nearest first (see
-/// [`KeyFile::starts_around`]), skipping cells whose MAC key is destroyed.
-/// Writes nothing to a cell where the message isn't authentic.
+/// `--full-scan`: tries the message (see [`try_at`]) at every cell but
+/// `origin` that isn't erased, nearest first (see [`KeyFile::cells_around`]).
+/// Returns the cell where it was decrypted. Writes nothing to the key where
+/// the message isn't authentic.
 ///
 /// The tag covers the offset, so the message is authentic at one cell at
 /// most, whatever offset it states or the receiver expected. The cost is the
 /// single attempt of [`find_authentic`]: each cell tried gives a forgery
 /// another, under another MAC key.
-fn scan<'a>(
-    key: &mut KeyFile,
-    message: &Unplaced<'a>,
-    origin: u32,
-) -> Result<Result<Found<'a>, Unauthenticated>> {
+fn scan(attempt: &mut Attempt<'_>, origin: u32) -> Result<Result<u32, Unauthenticated>> {
     let mut tried = 0;
-    for cell in key.starts_around(origin, message.cells()) {
-        match try_at(key, message, cell)? {
-            Ok(found) => return Ok(Ok(found)),
+    for cell in attempt.key.cells_around(origin) {
+        // An erased cell has no MAC key to check the tag with. That takes
+        // one small read to find out, where [`try_at`] would go over every
+        // cell that the message would use there, to finish an interrupted
+        // erasure. A key that has been in use is mostly erased cells.
+        if attempt.key.is_erased(cell)? {
+            continue;
+        }
+        match try_at(attempt, cell)? {
+            Ok(()) => return Ok(Ok(cell)),
             Err(Refusal::NotAuthentic) => tried += 1,
-            // No MAC key, so no tag check. (`starts_around` yields only
-            // cells with room, so the other two don't occur.)
-            Err(Refusal::PadGone(_) | Refusal::NoRoom(_) | Refusal::PastAnyKey(_)) => {}
+            // No room: no tag check. (The other two don't occur: the cell
+            // isn't erased, and a message that is too short isn't looked
+            // for.)
+            Err(Refusal::NoRoom(_) | Refusal::PadGone(_) | Refusal::TooShort { .. }) => {}
         }
     }
     Ok(Err(not_found(tried)))
 }
 
-/// Returns a warning if any pad between `place` and an authentic message at
-/// `cell` is intact: messages sent before this one haven't been received.
-/// Received cells are known by their destroyed pad, so a stale `place` (a
-/// lost `keys.toml`, say) raises no false warning.
-fn missing_before(key: &mut KeyFile, place: u32, cell: u32) -> Result<Option<String>> {
-    let Some((first, cells)) = key.intact_cells(place, cell)? else {
-        return Ok(None);
-    };
-    let (offset, first) = (cell_offset(cell), cell_offset(first));
-    Ok(Some(format!(
-        "this message starts at offset {offset}, past {cells} {cell} of pad (the first at \
-         offset {first}) that {is} still unused: up to {cells} {message} sent before this one \
-         {has} not arrived. Any that never arrive were lost or held back. A sequential message \
-         among them needs --offset or --full-scan when it arrives",
-        cell = plural(cells, "cell", "cells"),
-        is = plural(cells, "is", "are"),
-        message = plural(cells, "message", "messages"),
-        has = plural(cells, "has", "have"),
-    )))
-}
-
-/// Error-message suffix on finishing an interrupted pad destruction.
-/// `finished` is whether anything was left to destroy. Must not claim that
-/// the message was decrypted before: that is known only of one that
-/// authenticates.
-fn cleanup_note(finished: Result<bool>) -> String {
-    match finished {
-        Ok(false) => String::new(),
-        Ok(true) => ". An earlier run was interrupted while erasing the pad there, and what \
-                     was left of it has now been erased"
-            .to_string(),
-        Err(e) => format!(". What is left of the pad there could not be erased: {e:#}"),
-    }
-}
-
-/// The error for a message that is authentic at `cell` but has lost pad
-/// (`destroyed`), so was decrypted before. `finished` is the
-/// [`cleanup_note`]. No `--full-scan` hint: the tag covers the offset, so
-/// there is nowhere else to look.
-fn decrypted_before_error(cell: u32, destroyed: &Destroyed, finished: &str) -> anyhow::Error {
-    anyhow!(
-        "this message is authentic at offset {offset}, but {destroyed}, so it can't be \
-         decrypted: it or a copy of it was decrypted before, which erased the pad{finished}",
-        offset = cell_offset(cell)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{EncryptArgs, parse_offset};
-    use crate::commands::encrypt;
-    use crate::mac::{self, TAG_LEN};
-    use crate::message::{CELL_BODY, CELL_LEN, Form, seal};
-    use crate::store::KeyRef;
     use crate::testutil::{random_file, temp_path};
-    use std::num::NonZeroU64;
-    use std::path::Path;
+
+    fn received(input: &[u8]) -> Result<Received> {
+        receive(Input::memory(input.to_vec()))
+    }
+
+    /// The message that `received` holds.
+    fn message_of(received: &mut Received) -> Vec<u8> {
+        let mut rest = Vec::new();
+        received.contents.rewind().unwrap();
+        received.contents.read_to_end(&mut rest).unwrap();
+        rest
+    }
 
     #[test]
     fn only_text_that_was_taken_as_it_is_is_said_to_be_text() {
         let as_it_is = |input: &[u8]| {
-            let received = receive(input.to_vec()).unwrap();
+            let mut received = received(input).unwrap();
             assert!(received.block.is_none() && received.paper.is_none());
             for (wants_sequential, format) in
                 [(false, Format::Unordered), (true, Format::Sequential)]
             {
-                assert_eq!(received.message(wants_sequential).unwrap(), (format, input));
+                assert_eq!(received.format(wants_sequential).unwrap(), format);
             }
+            assert_eq!(message_of(&mut received), input);
             received.unlabelled_text()
         };
         for text in ["no label\n", "0000-0000\r\n\tAAAA==", "caf\u{e9} au lait"] {
@@ -555,244 +617,108 @@ mod tests {
             assert_eq!(as_it_is(other), "", "{other:?}");
         }
 
-        let sealed = [7u8; 29];
+        let message = [7u8; 29];
         for format in [Format::Unordered, Format::Sequential] {
-            let contents = [&[format.code()][..], &sealed].concat();
+            let contents = [&[format as u8][..], &message].concat();
             let block = armor::encode(Armor::Message, &contents, false);
-            let received = receive(block.into_bytes()).unwrap();
+            let mut received = received(block.as_bytes()).unwrap();
             assert_eq!(received.block, Some(Armor::Message.label()));
             assert!(received.paper.is_none());
             for wants_sequential in [false, true] {
-                let found = received.message(wants_sequential).unwrap();
-                assert_eq!(found, (format, &sealed[..]));
+                assert_eq!(received.format(wants_sequential).unwrap(), format);
+                assert_eq!(message_of(&mut received), message);
             }
             assert_eq!(received.unlabelled_text(), "");
         }
         // No format code: empty, 0, 3, and ASCII '1' (0x31, not the byte 1).
         for contents in [&[][..], &[0; 30], &[3; 30], b"1 is a digit here"] {
             let block = armor::encode(Armor::Message, contents, false);
-            let received = receive(block.into_bytes()).unwrap();
-            assert!(received.message(false).is_err(), "{contents:?}");
+            let mut received = received(block.as_bytes()).unwrap();
+            assert!(received.format(false).is_err(), "{contents:?}");
             assert_eq!(received.unlabelled_text(), "");
         }
         let key = armor::encode(Armor::Key, &[1; 30], true);
-        let Err(err) = receive(key.into_bytes()) else {
+        let Err(err) = received(key.as_bytes()) else {
             panic!("a key block was received as a message");
         };
         assert!(err.to_string().contains("not a message"), "{err}");
     }
 
-    /// The result of [`try_at`] as a word, or its error message. With
-    /// `first`, also runs [`finish_destroying`] and appends its note.
-    fn outcome(path: &Path, message: &Unplaced<'_>, cell: u32, first: bool) -> String {
-        let mut key = KeyFile::open(path).unwrap();
-        match try_at(&mut key, message, cell) {
-            Ok(Ok(_)) => "authentic".to_string(),
-            Ok(Err(refusal)) => {
-                let cleanup = match first {
-                    true => finish_destroying(&mut key, &refusal),
-                    false => String::new(),
-                };
-                let word = match refusal {
-                    Refusal::PastAnyKey(_) => "unplaceable",
-                    Refusal::NoRoom(_) => "out of reach",
-                    Refusal::PadGone(_) => "pad gone",
-                    Refusal::NotAuthentic => "not authentic",
-                };
-                format!("{word}{cleanup}")
+    /// Only the start of the input is looked at, wherever that ends.
+    #[test]
+    fn text_is_told_from_other_input_by_its_start() {
+        let start = label::BLOCK_SEARCH_LEN;
+        let text = |input: &[u8]| is_text(&mut Input::memory(input.to_vec())).unwrap();
+        // A two-byte character at the end of the start, and across it.
+        for at in [start - 2, start - 1] {
+            let mut input = vec![b'a'; start + 10];
+            input[at..at + 2].copy_from_slice("\u{e9}".as_bytes());
+            assert!(text(&input), "{at}");
+        }
+        // Half of a character isn't text, nor is a control character.
+        let mut input = vec![b'a'; start + 10];
+        input[start - 2] = 0xC3;
+        assert!(!text(&input));
+        input[start - 2] = 0x1b;
+        assert!(!text(&input));
+        // What comes after the start isn't looked at.
+        input[start - 2] = b'a';
+        input[start] = 0x1b;
+        assert!(text(&input));
+        // Input that ends in the middle of a character.
+        assert!(!text(b"caf\xC3"));
+        // Whitespace alone isn't text, however much of it there is.
+        assert!(!text(&vec![b' '; start + 10]));
+
+        // A message in a file is looked at where it is.
+        let (path, _) = random_file("decrypt-text", 2 * start);
+        let mut file = Input::open(Some(&path)).unwrap();
+        assert!(!is_text(&mut file).unwrap());
+        std::fs::write(&path, vec![b'a'; 2 * start]).unwrap();
+        assert!(is_text(&mut Input::open(Some(&path)).unwrap()).unwrap());
+    }
+
+    /// A block is found in a file as it is in memory, and a message that
+    /// isn't in one is left in its file.
+    #[test]
+    fn input_is_received_from_a_file_as_it_is_from_memory() {
+        let message = [7u8; 2000];
+        let contents = [&[Format::Sequential as u8][..], &message].concat();
+        let block = armor::encode(Armor::Message, &contents, true);
+        let path = temp_path("decrypt-receive");
+        // After other text, and after more of it than is searched.
+        for (before, found) in [(0, true), (1000, true), (label::BLOCK_SEARCH_LEN, false)] {
+            let input = ["x\n".repeat(before / 2), block.clone()].concat();
+            std::fs::write(&path, &input).unwrap();
+            let mut received = receive(Input::open(Some(&path)).unwrap()).unwrap();
+            assert_eq!(received.block.is_some(), found, "{before}");
+            if found {
+                assert_eq!(received.format(false).unwrap(), Format::Sequential);
+                assert_eq!(message_of(&mut received), message);
+            } else {
+                // Taken as it is, and as an unordered message unless asked.
+                assert_eq!(received.format(false).unwrap(), Format::Unordered);
+                assert_eq!(message_of(&mut received), input.as_bytes());
+                assert_eq!(received.stated_offset().unwrap(), Some(0x0a78_0a78));
+                assert!(received.unlabelled_text().contains("The input is text"));
             }
-            Err(error) => format!("{error:#}"),
         }
+        // Too short to state an offset.
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let mut received = receive(Input::open(Some(&path)).unwrap()).unwrap();
+        assert_eq!(received.stated_offset().unwrap(), None);
     }
 
     #[test]
-    fn only_an_authentic_message_has_the_rest_of_its_pad_destroyed() {
-        let (path, pad) = random_file("decrypt-try-at", 5 * CELL_LEN + 100);
-        let (cell, mac) = (CELL_LEN, mac::KEY_LEN);
-        // Cells 1-3, sealed with the MAC key of cell 1.
-        let ciphertext = vec![7u8; 2 * CELL_BODY + 1];
-        let span = Span::new(1, ciphertext.len() as u64).unwrap();
-        let mac_key: [u8; mac::KEY_LEN] = pad[cell..cell + mac].try_into().unwrap();
-        let sent = seal(
-            Format::Sequential,
-            Form::Binary,
-            span,
-            &ciphertext,
-            &mac_key,
-        );
-        let mut forged = sent.clone();
-        forged[5] ^= 1;
-        let at = |message: &[u8], cell: u32| {
-            outcome(&path, &Unplaced::sequential(message).unwrap(), cell, false)
-        };
-        let first = |message: &[u8], cell: u32| {
-            outcome(&path, &Unplaced::sequential(message).unwrap(), cell, true)
-        };
-        let key = || std::fs::read(&path).unwrap();
-        let finished = "An earlier run was interrupted while erasing the pad there, and what was \
-                        left of it has now been erased";
-
-        for (message, cell, expected) in [
-            (&sent, 1, "authentic"),
-            (&sent, 0, "not authentic"),
-            (&sent, 2, "not authentic"),
-            (&forged, 1, "not authentic"),
-        ] {
-            assert_eq!(at(message, cell), expected, "cell {cell}");
-            assert_eq!(first(message, cell), expected, "cell {cell}");
+    fn a_block_states_its_format_in_its_first_byte() {
+        assert_eq!(stated_by(Some(1)).unwrap(), Format::Unordered);
+        assert_eq!(stated_by(Some(2)).unwrap(), Format::Sequential);
+        for code in [0, 3, b'1', 0x80, 0xFF] {
+            let err = stated_by(Some(code)).unwrap_err().to_string();
+            let said = format!("its first byte is {code}, not 1 (unordered) or 2 (sequential)");
+            assert!(err.contains(&said), "{err}");
         }
-        assert_eq!(key(), pad);
-
-        // An interrupted destruction: only the last cell's MAC bytes zeroed.
-        let mut interrupted = pad.clone();
-        interrupted[3 * cell..3 * cell + mac].fill(0);
-        std::fs::write(&path, &interrupted).unwrap();
-
-        // Not authentic, so the half-destroyed cell is left alone, even on a
-        // first try.
-        for (message, cell) in [(&forged, 1), (&sent, 0), (&sent, 2)] {
-            assert_eq!(first(message, cell), "not authentic", "cell {cell}");
-            assert_eq!(key(), interrupted);
-        }
-        let err = first(&sent, 1);
-        assert!(
-            err.starts_with(
-                "this message is authentic at offset 1024, but the pad at offset 3072 is erased \
-                 (all zeros), so it can't be decrypted"
-            ) && err.ends_with(finished),
-            "{err}"
-        );
-        let after = key();
-        assert_eq!(after[..cell], pad[..cell]);
-        assert!(after[cell..4 * cell].iter().all(|&b| b == 0));
-        assert_eq!(after[4 * cell..], pad[4 * cell..]);
-        assert_eq!(first(&sent, 1), "pad gone");
-        assert_eq!(first(&forged, 1), "pad gone");
-
-        // Partly past the end of the key, wholly past it, and past the end
-        // of any key.
-        for (cell, expected) in [
-            (4, "out of reach"),
-            (6, "out of reach"),
-            (u32::MAX - 2, "unplaceable"),
-        ] {
-            assert_eq!(first(&sent, cell), expected, "cell {cell}");
-        }
-        assert_eq!(key(), after);
-
-        // Interrupted later: every MAC key gone, and the rest zeroed a cell
-        // and a half in.
-        let mut interrupted = pad.clone();
-        for i in 1..4 {
-            interrupted[i * cell..i * cell + mac].fill(0);
-        }
-        interrupted[cell..2 * cell + 500].fill(0);
-        std::fs::write(&path, &interrupted).unwrap();
-        // `try_at` alone, as in a scan, writes nothing.
-        for message in [&sent, &forged] {
-            assert_eq!(at(message, 1), "pad gone");
-            assert_eq!(key(), interrupted);
-        }
-        // A first try finishes the half-destroyed cells of the span tried and
-        // no others: cell 3 for a one-cell message, then the rest for the
-        // forgery.
-        let short = seal(
-            Format::Sequential,
-            Form::Binary,
-            Span::new(3, 16).unwrap(),
-            &[7; 16],
-            &mac_key,
-        );
-        assert_eq!(first(&short, 3), format!("pad gone. {finished}"));
-        let mut left = interrupted.clone();
-        left[3 * cell..4 * cell].fill(0);
-        assert_eq!(key(), left);
-        assert_eq!(first(&forged, 1), format!("pad gone. {finished}"));
-        assert_eq!(key(), after);
-        assert_eq!(first(&forged, 1), "pad gone");
-    }
-
-    /// The attack the cell layout exists to stop. Null padding XORed with pad
-    /// is the pad itself, so anyone who sees a short message knows the pad
-    /// bytes under its padding. If a message could start in those bytes, they
-    /// would be its MAC key, and a valid tag could be forged for anything.
-    #[test]
-    fn known_pad_cannot_authenticate_a_forgery() {
-        let dir = temp_path("crypt-forgery");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = |name: &str| dir.join(name);
-        let mut pad = vec![0u8; 4 * CELL_LEN];
-        getrandom::fill(&mut pad).unwrap();
-        // Two copies: encrypting destroys the message's pad in the sender's.
-        for copy in ["send", "recv"] {
-            std::fs::write(path(copy), &pad).unwrap();
-        }
-        std::fs::write(path("msg"), b"hello bob").unwrap();
-
-        encrypt::run(EncryptArgs {
-            key: KeyRef::Path(path("send")),
-            input: Some(path("msg")),
-            armor: false,
-            checksum: false,
-            paper: false,
-            // 95 null bytes: room for a MAC key and a forgery's pad. The
-            // default padding, to 64 bytes, would leave only 31.
-            padding: NonZeroU64::new(128),
-            offset: Some(0),
-            sequential: false,
-            output: Some(path("enc")),
-        })
-        .unwrap();
-        let enc = std::fs::read(path("enc")).unwrap();
-        assert_eq!(enc.len(), 128);
-
-        // What an eavesdropper learns from the ciphertext alone.
-        let body = &enc[4..enc.len() - TAG_LEN];
-        let known = &body[4 + 9..]; // after the length and "hello bob"
-        let known_at = mac::KEY_LEN + 4 + 9;
-        assert_eq!(known, &pad[known_at..known_at + known.len()]);
-
-        // A forgery encrypted with those bytes, and tagged with the first of
-        // them as its MAC key.
-        let (mac_key, enc_pad) = known.split_at(mac::KEY_LEN);
-        let mac_key = mac_key.try_into().unwrap();
-        let mut forged_body = 4u32.to_le_bytes().to_vec();
-        forged_body.extend_from_slice(b"evil");
-        xor_in_place(&mut forged_body, &enc_pad[..8]);
-
-        let decrypt = |input: &str, offset: Option<u32>| {
-            run(DecryptArgs {
-                key: KeyRef::Path(path("recv")),
-                input: Some(path(input)),
-                offset,
-                sequential: offset.is_some(),
-                full_scan: false,
-                output: Some(path("out")),
-            })
-        };
-
-        // An unordered message can't state that offset, which counts cells.
-        // The nearest it gets is the cell those bytes are in, whose MAC key
-        // is at its start, where nobody has seen it.
-        let tag = message::tag(mac_key, Format::Unordered, 0, &forged_body);
-        let forged = [&0u32.to_le_bytes()[..], &forged_body, &tag].concat();
-        std::fs::write(path("forged"), forged).unwrap();
-        let err = decrypt("forged", None).unwrap_err().to_string();
-        assert!(err.contains("failed authentication"), "{err}");
-        assert!(!path("out").exists(), "forged message produced output");
-
-        // Nor can a receiver be talked into giving it for a sequential
-        // message: `--offset` is refused unless it is a cell boundary. Again
-        // the nearest is the cell those bytes are in.
-        let err = parse_offset(&known_at.to_string()).unwrap_err();
-        assert!(err.contains("is not a multiple of 1024 bytes"), "{err}");
-        let tag = message::tag(mac_key, Format::Sequential, 0, &forged_body);
-        std::fs::write(path("forged"), [&forged_body[..], &tag].concat()).unwrap();
-        let err = decrypt("forged", Some(0)).unwrap_err().to_string();
-        assert!(err.contains("failed authentication"), "{err}");
-        assert!(!path("out").exists(), "forged message produced output");
-
-        decrypt("enc", None).unwrap();
-        assert_eq!(std::fs::read(path("out")).unwrap(), b"hello bob");
+        let err = stated_by(None).unwrap_err().to_string();
+        assert!(err.contains("the block is empty"), "{err}");
     }
 }

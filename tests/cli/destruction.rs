@@ -5,6 +5,21 @@ use super::{KeyFile, Run, SEQ, alice_and_bob, alone, never_says, says};
 use std::fs;
 use std::path::Path;
 
+/// Runs `paddy` with `args` as `person`, with a standard output that is a
+/// pipe that nobody reads any more. Returns its exit status and what it
+/// wrote to standard error.
+#[cfg(unix)]
+fn unread(person: &super::Person, args: &[&str], stdin: &[u8]) -> (Option<i32>, String) {
+    use std::io::Write;
+
+    let mut child = person.command(args).spawn().unwrap();
+    drop(child.stdout.take());
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code(), err)
+}
+
 #[test]
 fn sequential_messages_destroy_their_pad() {
     let (alice, bob) = alice_and_bob("destroy", "200kB");
@@ -202,29 +217,144 @@ fn output_that_cannot_be_written_costs_nothing() {
         fs::set_permissions(&bob_key.path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(bob.decrypt(SEQ, &three).ok().stdout(), b"three");
 
-        // A failure after the output file has been opened: in a read-only
-        // contact directory, the new offset can't be recorded.
+        // A failure after the pad is erased: in a read-only contact directory,
+        // the new offset can't be recorded. The pad is spent by then, so the
+        // message is written all the same, and the error says where the next
+        // one goes.
         fs::set_permissions(&alice_key.path, fs::Permissions::from_mode(0o600)).unwrap();
         let contact = alice.dir.join("bob");
         fs::set_permissions(&contact, fs::Permissions::from_mode(0o500)).unwrap();
         // Permissions don't stop root.
         if fs::File::create(contact.join("probe")).is_err() {
-            fs::write(alice.file("kept.enc"), b"an earlier message").unwrap();
             let err = alice
-                .encrypt(&["--sequential", "-o", "kept.enc"], b"four")
+                .encrypt(&["--sequential", "-o", "four.enc"], b"four")
                 .code(1)
                 .stderr();
-            says(&err, "keys.toml");
-            assert_eq!(
-                fs::read(alice.file("kept.enc")).unwrap(),
-                b"an earlier message"
+            says(
+                &err,
+                "the message was written, but this key's new offset could not be recorded: the \
+                 next message needs --offset 4096",
             );
+            says(&err, "keys.toml");
             assert_eq!(alice.offset("bob", "k1"), Some(3));
-            assert!(alice_key.whole_from(3));
+            assert!(alice_key.gone(3..4) && alice_key.whole_from(4));
+            let four = fs::read(alice.file("four.enc")).unwrap();
+            assert_eq!(bob.decrypt(SEQ, &four).ok().stdout(), b"four");
+
+            // The record is behind now. The pad that it points at is erased,
+            // so it is refused, with the offset to continue from.
+            let err = alice.encrypt(SEQ, b"five").refused();
+            says(&err, "the pad at offset 3072 is erased (all zeros)");
+            says(&err, "--offset 4096");
+            assert!(alice_key.whole_from(4));
+
+            // A message that is lost once its pad is spent, here to a pipe
+            // that nobody reads, can't be recorded either. The error says
+            // both, and where the next message goes.
+            let (code, err) = unread(&alice, &["encrypt", "bob:k1", "--offset", "4096"], b"six");
+            assert_eq!(code, Some(1), "{err}");
+            says(
+                &err,
+                "error: this message's pad is spent, but it was not written in full: could not \
+                 write to stdout",
+            );
+            says(&err, "Nor could this key's new offset be recorded");
+            says(&err, "keys.toml");
+            says(&err, "the next message needs --offset 5120");
+            assert_eq!(alice.offset("bob", "k1"), Some(3));
+            assert!(alice_key.gone(3..5) && alice_key.whole_from(5));
         }
         fs::set_permissions(&contact, fs::Permissions::from_mode(0o700)).unwrap();
         let _ = fs::remove_file(contact.join("probe"));
     }
+}
+
+/// A file for the data is created before the message is tried, so that a
+/// path that can't be written to is refused first, whatever the message is.
+/// A message that is refused doesn't leave the file behind, or change one
+/// that was there.
+#[test]
+fn decrypted_output_is_opened_before_the_message_is_tried() {
+    let (alice, bob) = alice_and_bob("output-first", "200kB");
+    let key = bob.receiving_key();
+    let message = alice.send(&[], b"kept");
+    let mut forged = message.clone();
+    *forged.last_mut().unwrap() ^= 1;
+
+    for flags in [
+        &["-o", "missing/out"][..],
+        &["-o", "missing/out", "--full-scan"],
+    ] {
+        for input in [&message, &forged] {
+            let err = bob.decrypt(flags, input).refused();
+            says(&err, "could not write missing/out");
+            never_says(&err, "authentication");
+            never_says(&err, "--full-scan now tries");
+        }
+    }
+    assert!(key.intact());
+
+    let err = bob.decrypt(&["-o", "out"], &forged).refused();
+    says(&err, "message failed authentication");
+    assert!(!bob.file("out").exists());
+    fs::write(bob.file("out"), b"what was there").unwrap();
+    bob.decrypt(&["-o", "out"], &forged).refused();
+    assert_eq!(fs::read(bob.file("out")).unwrap(), b"what was there");
+    assert!(key.intact());
+
+    bob.decrypt(&["-o", "out"], &message).ok();
+    assert_eq!(fs::read(bob.file("out")).unwrap(), b"kept");
+    bob.decrypt(&["-o", "new"], &alice.send(&[], b"made")).ok();
+    assert_eq!(fs::read(bob.file("new")).unwrap(), b"made");
+}
+
+/// The stored offset moves past a message whose pad is spent, even one that
+/// isn't decrypted: one that was decrypted before, whose interrupted erasure
+/// is finished. If the offset can't be recorded, the error says that as
+/// well, and where the next sequential message is expected.
+#[cfg(unix)]
+#[test]
+fn an_offset_that_cannot_be_recorded_is_reported_with_any_outcome() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (alice, bob) = alice_and_bob("unrecorded", "200kB");
+    let key = bob.receiving_key();
+    // Two cells, then one.
+    let first = alice.send(SEQ, &[7; 1500]);
+    let second = alice.send(SEQ, b"second");
+    // An erasure of the first that was cut off as it began.
+    key.zero_mac_keys(&[1]);
+
+    let contact = bob.dir.join("alice");
+    fs::set_permissions(&contact, fs::Permissions::from_mode(0o500)).unwrap();
+    // Permissions don't stop root.
+    if fs::File::create(contact.join("probe")).is_err() {
+        let err = bob.decrypt(SEQ, &first).refused();
+        says(
+            &err,
+            "this message is authentic at offset 0, but the pad at offset 1024 is erased",
+        );
+        says(&err, "Nor could this key's new offset be recorded");
+        says(&err, "keys.toml");
+        says(&err, "the next sequential message needs --offset 2048");
+        assert_eq!(bob.offset("alice", "k1"), Some(0));
+        assert!(key.gone(0..2) && key.whole_from(2));
+
+        // A message that is decrypted says where the next one is, too.
+        let run = bob.decrypt(&["--offset", "2048"], &second).code(1);
+        assert_eq!(run.stdout(), b"second");
+        let err = run.stderr();
+        says(
+            &err,
+            "the message was decrypted, but this key's new offset could not be recorded: the \
+             next sequential message needs --offset 3072",
+        );
+        says(&err, "keys.toml");
+        assert_eq!(bob.offset("alice", "k1"), Some(0));
+        assert!(key.gone(0..3) && key.whole_from(3));
+    }
+    fs::set_permissions(&contact, fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = fs::remove_file(contact.join("probe"));
 }
 
 #[test]
@@ -317,6 +447,98 @@ fn decrypted_output_can_be_a_pipe_or_a_device() {
     bob.decrypt(&["-o", "/dev/null"], &enc).code(1);
 }
 
+/// An output file is created under the name that was given for it, and not
+/// through a symbolic link that leads nowhere. Nothing is used, the link is
+/// left where it is, and no file appears where it points.
+#[cfg(unix)]
+#[test]
+fn output_is_not_created_through_a_link_to_nothing() {
+    let (alice, bob) = alice_and_bob("output-dangling", "200kB");
+    let alice_key = alice.sending_key();
+    let bob_key = bob.receiving_key();
+    let message = alice.send(&[], b"kept");
+
+    let unchanged = |person: &super::Person| {
+        let link = fs::symlink_metadata(person.file("link")).unwrap();
+        assert!(link.file_type().is_symlink(), "the link was replaced");
+        assert!(!person.file("nothing").exists(), "a file was created");
+    };
+    let why = "--output link is a symbolic link to a file that doesn't exist";
+    for person in [&alice, &bob] {
+        std::os::unix::fs::symlink(person.file("nothing"), person.file("link")).unwrap();
+    }
+
+    // A message that would have been encrypted, and one that wouldn't have:
+    // the pad at offset 0 is erased.
+    for flags in [&["-o", "link"][..], &["-o", "link", "--offset", "0"]] {
+        says(&alice.encrypt(flags, b"x").refused(), why);
+        unchanged(&alice);
+    }
+    assert_eq!(alice.offset("bob", "k1"), Some(1));
+    assert!(alice_key.gone(0..1) && alice_key.whole_from(1));
+
+    says(&bob.decrypt(&["-o", "link"], &message).refused(), why);
+    unchanged(&bob);
+    assert!(bob_key.intact());
+    assert_eq!(bob.decrypt(&[], &message).ok().stdout(), b"kept");
+}
+
+/// A message is written once its pad is erased, so output that fails then
+/// has cost the pad and the message: the error says so, in whatever form the
+/// message was to be written.
+#[cfg(unix)]
+#[test]
+fn output_that_fails_once_the_pad_is_spent_is_said_to_have_cost_it() {
+    let (alice, _bob) = alice_and_bob("output-lost", "200kB");
+    let key = alice.sending_key();
+    for (used, flags) in [&[][..], &["--armor"], &["--paper"]].iter().enumerate() {
+        let args = [&["encrypt", "bob:k1"], *flags].concat();
+        let (code, err) = unread(&alice, &args, b"lost");
+        assert_eq!(code, Some(1), "{flags:?}: {err}");
+        says(
+            &err,
+            "error: this message's pad is spent, but it was not written in full: could not \
+             write to stdout",
+        );
+        never_says(&err, "recorded");
+        assert_eq!(alice.offset("bob", "k1"), Some(used as u32 + 1));
+        assert!(
+            key.gone(0..used + 1) && key.whole_from(used + 1),
+            "{flags:?}"
+        );
+    }
+}
+
+/// The data is written before its pad is erased, so output that fails while
+/// it is written has cost nothing: the message decrypts again.
+#[cfg(unix)]
+#[test]
+fn output_that_fails_while_it_is_written_costs_nothing() {
+    use std::io::Write;
+
+    let (alice, bob) = alice_and_bob("output-fails", "200kB");
+    let bob_key = bob.receiving_key();
+    let message = alice.send(SEQ, b"kept");
+    let state = bob.keys_toml("alice");
+
+    // Standard output is a pipe that nobody reads any more.
+    let mut child = bob
+        .command(&["decrypt", "alice:k1", "--sequential"])
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child.stdin.take().unwrap().write_all(&message).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    says(&err, "error: could not write to stdout");
+    never_says(&err, "erased");
+    assert!(bob_key.intact());
+    assert_eq!(bob.keys_toml("alice"), state);
+    assert_eq!(bob.decrypt(SEQ, &message).ok().stdout(), b"kept");
+    assert!(bob_key.gone(0..1) && bob_key.whole_from(1));
+}
+
 /// Decrypting a message again finishes an interrupted destruction of its
 /// pad. It only decrypts again if none of that pad had gone.
 ///
@@ -353,7 +575,13 @@ fn an_interrupted_destruction_is_finished() {
     never_says(&err, "decrypted before");
     assert_eq!(bob_key.read(), before);
     let err = refused(bob.decrypt(&[], &first), true);
-    says(&err, "erased");
+    says(
+        &err,
+        "this message is authentic at offset 0, but the pad at offset 2048 is erased (all \
+         zeros), so it can't be decrypted: it or a copy of it was decrypted before, which \
+         erased the pad. An earlier run was interrupted while erasing the pad there, and what \
+         was left of it has now been erased",
+    );
     assert!(bob_key.gone(0..3) && bob_key.whole(3..4));
     refused(bob.decrypt(&[], &first), false);
 
@@ -361,12 +589,12 @@ fn an_interrupted_destruction_is_finished() {
     let second = send(&[]);
     bob_key.zero_mac_keys(&[3, 4, 5]);
     bob_key.zero(3 * 1024..4 * 1024 + 300);
-    refused(bob.decrypt(&[], &second), true);
+    refused(bob.decrypt(&[], &second), false);
     assert!(bob_key.gone(3..6) && bob_key.whole(6..7));
 
-    // 3. A sequential message. Its pad is destroyed after the stored offset
-    // has moved past it, so without `--offset` it is only tried there, where
-    // it isn't authentic, and nothing is done to the pad that it used.
+    // 3. A sequential message that the stored offset has moved past. Without
+    // `--offset` it is only tried there, where it isn't authentic, and
+    // nothing is done to the pad that it used.
     bob.set_keys_toml("alice", "[recv]\nk1 = 6\n");
     let third = send(SEQ);
     assert_eq!(bob.decrypt(SEQ, &third).ok().stdout(), vec![9; 2000]);
@@ -396,7 +624,8 @@ fn an_interrupted_destruction_is_finished() {
     says(&err, "decrypted before");
     assert!(bob_key.gone(6..9) && bob_key.whole(9..10));
 
-    // 4. Interrupted once the offset was recorded, before any pad was zeroed.
+    // 4. The stored offset is past a message whose pad is whole, as when a
+    // later message arrived first.
     // Neither the message nor a forgery of it is tried at its intact pad
     // unasked: that would give a forgery a second MAC key to be tried with.
     bob_key.restore(6..9);
@@ -423,6 +652,65 @@ fn an_interrupted_destruction_is_finished() {
     let fourth = send(SEQ);
     assert_eq!(bob.decrypt(SEQ, &fourth).ok().stdout(), vec![9; 2000]);
     assert!(bob_key.gone(0..12) && bob_key.whole(12..13));
+
+    // 5. The sender's side: a run that was cut off between
+    // erasing a message's pad and recording it. The record points at erased
+    // pad, which is refused, with the offset where the unused pad goes on.
+    assert_eq!(alice.offset("bob", "k1"), Some(12));
+    alice.set_keys_toml("bob", "[send]\nk1 = 9\n");
+    let err = alice.encrypt(&[], b"x").refused();
+    says(
+        &err,
+        "the pad at offset 9216 is erased (all zeros): an earlier message used it",
+    );
+    says(
+        &err,
+        "This key's recorded offset is behind what it has used",
+    );
+    says(&err, "with --offset 12288");
+    assert_eq!(alice.offset("bob", "k1"), Some(9));
+    let fifth = alice.send(&["--offset", "12288"], b"fifth");
+    assert_eq!(alice.offset("bob", "k1"), Some(13));
+    assert_eq!(bob.decrypt(&[], &fifth).ok().stdout(), b"fifth");
+    // An offset that was given isn't the record's to be behind.
+    let err = alice.encrypt(&["--offset", "0"], b"x").refused();
+    says(&err, "the pad at offset 0 is erased (all zeros)");
+    never_says(&err, "recorded offset is behind");
+
+    // 6. The sender's side again: a run that was cut off as it began to
+    // erase the pad of a three-cell message. The cells after the first have
+    // lost their MAC bytes, and nothing was written or recorded. The same
+    // message would reach them, so it is refused, with the same help.
+    let alice_key = alice.sending_key();
+    alice_key.zero_mac_keys(&[14, 15]);
+    let began = alice_key.read();
+    let err = alice.encrypt(&[], &[9; 2000]).refused();
+    says(
+        &err,
+        "the pad at offset 14336 is erased (all zeros), and this message would reach it from \
+         this key's recorded offset (13312)",
+    );
+    never_says(&err, "an earlier message used it");
+    says(&err, "with --offset 16384");
+    assert_eq!(alice.offset("bob", "k1"), Some(13));
+    assert_eq!(alice_key.read(), began);
+    let sixth = alice.send(&["--offset", "16384"], &[9; 2000]);
+    assert_eq!(alice.offset("bob", "k1"), Some(19));
+    assert_eq!(bob.decrypt(&[], &sixth).ok().stdout(), vec![9; 2000]);
+    // A message that isn't encrypted leaves no output file behind, and an
+    // existing one as it was: not even the first line of a block of text.
+    fs::write(alice.file("kept.enc"), b"an earlier message").unwrap();
+    for out in ["kept.enc", "new.enc"] {
+        for flags in [&[][..], &["--armor"], &["--paper"]] {
+            let refused = [&["--offset", "0", "-o", out], flags].concat();
+            alice.encrypt(&refused, b"x").refused();
+        }
+    }
+    assert_eq!(
+        fs::read(alice.file("kept.enc")).unwrap(),
+        b"an earlier message"
+    );
+    assert!(!alice.file("new.enc").exists());
 }
 
 #[test]

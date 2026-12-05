@@ -4,6 +4,8 @@
 mod contacts;
 mod destruction;
 mod full_scan;
+#[cfg(unix)]
+mod interrupt;
 mod keys;
 mod messages;
 mod paper;
@@ -91,6 +93,12 @@ fn never_says(text: &str, part: &str) {
     assert!(!text.contains(part), "{part:?} is in:\n{text}");
 }
 
+/// `len` bytes that aren't all alike: a pattern with a period of 251, which
+/// lines up with no cell, line or batch.
+fn sample(len: u32) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
 fn scratch(test: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{test}"));
     let _ = fs::remove_dir_all(&dir);
@@ -123,7 +131,8 @@ impl Person {
         self.work.join(name)
     }
 
-    fn run_with(&self, args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Run {
+    /// `paddy` with `args`, as this person, with all three streams piped.
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_paddy"));
         cmd.args(args)
             .current_dir(&self.work)
@@ -133,6 +142,11 @@ impl Person {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn run_with(&self, args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Run {
+        let mut cmd = self.command(args);
         for (k, v) in env {
             cmd.env(k, v);
         }

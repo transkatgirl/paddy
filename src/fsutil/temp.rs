@@ -249,7 +249,7 @@ pub fn destroy_if_leftover(path: &Path) -> io::Result<Option<u64>> {
 /// zeroed and deleted on drop unless it is moved there
 /// ([`TempFile::persist`], [`TempFile::replace`]). It is zeroed because it
 /// may hold a key; the caveat about overwriting in place at
-/// `pad::KeyFile::destroy_message_pad` applies here too.
+/// `pad::destroy_key` applies here too.
 ///
 /// The file is locked for as long as it is temporary. A killed run leaves
 /// its file behind, but not the lock: that is how the next run to make a

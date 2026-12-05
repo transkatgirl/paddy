@@ -1,7 +1,7 @@
 //! Messages: round trips in both formats, offset tracking in `keys.toml`, key
 //! files, and messages that aren't authentic.
 
-use super::{KeyFile, SEQ, alice_and_bob, alone, files_in, says};
+use super::{KeyFile, SEQ, alice_and_bob, alone, files_in, sample, says};
 use std::fs;
 
 #[test]
@@ -42,12 +42,130 @@ fn unordered_round_trip_advances_offset() {
 #[test]
 fn files_and_output_flag() {
     let (alice, bob) = alice_and_bob("files", "200kB");
-    let message: Vec<u8> = (0..5000u32).map(|i| (i * 31 % 251) as u8).collect();
+    let message = sample(5000);
     fs::write(alice.file("msg.bin"), &message).unwrap();
     alice.encrypt(&["msg.bin", "-o", "msg.enc"], b"").ok();
     fs::copy(alice.file("msg.enc"), bob.file("msg.enc")).unwrap();
     bob.decrypt(&["msg.enc", "--output", "msg.out"], b"").ok();
     assert_eq!(fs::read(bob.file("msg.out")).unwrap(), message);
+}
+
+/// A file is read as it is encrypted or decrypted, in parts that are a
+/// megabyte of pad each, and is the same for it however many parts it
+/// takes. So is a block of text, which is written as it is encrypted.
+#[test]
+fn a_file_of_several_megabytes_comes_back() {
+    let (alice, bob) = alice_and_bob("large", "9MB");
+    let alice_key = alice.sending_key();
+    let bob_key = bob.receiving_key();
+    let data = sample(2_500_000);
+    fs::write(alice.file("big.bin"), &data).unwrap();
+
+    // 2500024 bytes are padded to 2555904 as binary, which takes 2577 cells.
+    let mut used = 0;
+    for flags in [&[][..], &["--sequential"], &["--armor", "--checksum"]] {
+        let sent = [&["big.bin", "-o", "big.enc"], flags].concat();
+        alice.encrypt(&sent, b"").ok().quiet();
+        used += 2577;
+        assert_eq!(alice.offset("bob", "k1"), Some(used as u32), "{flags:?}");
+        assert!(alice_key.gone(0..used) && alice_key.whole_from(used));
+        fs::copy(alice.file("big.enc"), bob.file("big.enc")).unwrap();
+
+        // A block of text states its format. A binary message doesn't.
+        let sequential = flags == ["--sequential"];
+        let flag: &[&str] = if sequential { &["--sequential"] } else { &[] };
+        let received = [&["big.enc", "-o", "big.out"], flag].concat();
+        bob.decrypt(&received, b"").ok().quiet();
+        let out = fs::read(bob.file("big.out")).unwrap();
+        assert!(out == data, "{flags:?}: the data came back wrong");
+        assert_eq!(bob.offset("alice", "k1"), Some(used as u32), "{flags:?}");
+        assert!(bob_key.gone(0..used) && bob_key.whole_from(used));
+    }
+    let block = fs::read_to_string(alice.file("big.enc")).unwrap();
+    assert!(block.starts_with("--- BEGIN PADDY MESSAGE ---\n"));
+    assert!(block.ends_with("\n--- END PADDY MESSAGE ---\n"));
+    says(&block, "\n--- CHECKSUM ");
+}
+
+/// A file is read as it is needed, and an output file is written as its
+/// contents come. Where the two are one file, all of it is read first.
+#[test]
+fn a_file_can_be_its_own_output() {
+    let (alice, bob) = alice_and_bob("in-place", "4MB");
+    // More than is encrypted in one part.
+    let data = sample(1_500_000);
+
+    fs::write(alice.file("doc"), &data).unwrap();
+    alice.encrypt(&["doc", "-o", "doc"], b"").ok();
+    let message = fs::read(alice.file("doc")).unwrap();
+    assert!(message.len() > data.len());
+    // Under another name, too.
+    #[cfg(unix)]
+    {
+        fs::write(alice.file("doc"), &data).unwrap();
+        fs::hard_link(alice.file("doc"), alice.file("link")).unwrap();
+        alice.encrypt(&["doc", "-o", "link", "--armor"], b"").ok();
+        let block = fs::read_to_string(alice.file("doc")).unwrap();
+        assert!(block.ends_with("\n--- END PADDY MESSAGE ---\n"));
+        fs::write(bob.file("block"), block).unwrap();
+    }
+
+    fs::write(bob.file("doc"), &message).unwrap();
+    bob.decrypt(&["doc", "-o", "doc"], b"").ok();
+    assert!(fs::read(bob.file("doc")).unwrap() == data);
+    #[cfg(unix)]
+    {
+        bob.decrypt(&["block", "-o", "block"], b"").ok();
+        assert!(fs::read(bob.file("block")).unwrap() == data);
+    }
+}
+
+/// A file is encrypted as it was when the command opened it, even if it has
+/// grown by the time its pad is erased: here, while the command waits for a
+/// key that is in use. The message is sized before that, from the file's
+/// length, and is written once the pad is gone.
+#[test]
+fn a_file_that_grows_while_its_key_is_waited_for_is_encrypted_whole() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let (alice, bob) = alice_and_bob("input-grows", "200kB");
+    let key = alice.sending_key();
+    let data = b"hello world";
+    let more = [b'!'; 40];
+    for (flags, out) in [
+        (&[][..], "binary.enc"),
+        (&["--armor"][..], "armor.enc"),
+        (&["--paper"][..], "paper.enc"),
+    ] {
+        fs::write(alice.file("growing"), data).unwrap();
+        // As another `paddy` holds a key that it is using.
+        let held = fs::File::open(&key.path).unwrap();
+        held.lock().unwrap();
+        let args = [&["encrypt", "bob:k1", "growing", "-o", out], flags].concat();
+        let mut child = alice.command(&args).spawn().unwrap();
+        drop(child.stdin.take());
+        // Time to open the file and to get as far as the key.
+        std::thread::sleep(Duration::from_millis(500));
+        let exited = child.try_wait().unwrap();
+        assert!(exited.is_none(), "{flags:?}: the key wasn't waited for");
+        let mut growing = fs::OpenOptions::new()
+            .append(true)
+            .open(alice.file("growing"))
+            .unwrap();
+        growing.write_all(&more).unwrap();
+        drop(held);
+
+        let run = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{flags:?}: {err}");
+        let message = fs::read(alice.file(out)).unwrap();
+        let received = bob.decrypt(&[], &message).ok().stdout();
+        // (All of the longer file, if the command was slow to open it: that
+        // is a message that was sized from what went into it, too.)
+        let grown = [&data[..], &more].concat();
+        assert!(received == data || received == grown, "{flags:?}");
+    }
 }
 
 #[test]
@@ -171,70 +289,44 @@ fn an_unordered_message_puts_a_sequential_chain_back_in_step() {
     assert_eq!(alice.offset("bob", "k1"), Some(14));
 }
 
+/// A message is decrypted wherever it is in the key, with nothing said about
+/// the ones before it that haven't arrived: the pad that they used stays as
+/// it is, for when they do.
 #[test]
-fn messages_that_have_not_arrived_are_reported() {
+fn a_message_is_decrypted_past_others_that_have_not_arrived() {
     let (alice, bob) = alice_and_bob("missing", "200kB");
+    let bob_key = bob.receiving_key();
 
-    let _one = alice.send(SEQ, b"one");
-    // Two cells (a 1008-byte body): the warning counts 3 cells for 2 messages.
+    let one = alice.send(SEQ, b"one");
+    // Two cells (a 1008-byte body).
     let two = alice.send(SEQ, &[2; 1000]);
     let three = alice.send(&[], b"three");
     let four = alice.send(SEQ, b"four");
-    let run = bob.decrypt(&[], &three).ok();
+    let run = bob.decrypt(&[], &three).ok().quiet();
     assert_eq!(run.stdout(), b"three");
-    let err = run.stderr();
-    says(&err, "warning: this message starts at offset 3072");
-    says(&err, "past 3 cells of pad (the first at offset 0)");
-    says(
-        &err,
-        "up to 3 messages sent before this one have not arrived",
-    );
     assert_eq!(bob.offset("alice", "k1"), Some(4));
+    assert!(bob_key.whole(0..3) && bob_key.gone(3..4));
     let run = bob.decrypt(SEQ, &four).ok().quiet();
     assert_eq!(run.stdout(), b"four");
 
-    // A late message behind the stored offset reports nothing. A later gap is
-    // counted from the stored offset, so cell 0 isn't reported again.
+    // The late ones decrypt behind the stored offset, which stays.
     let run = bob.decrypt(&["--offset", "1024"], &two).ok().quiet();
     assert_eq!(run.stdout(), vec![2; 1000]);
-    let _lost = alice.send(SEQ, b"lost");
-    let six = alice.send(SEQ, b"six");
-    let run = bob.decrypt(&["--offset", "6144"], &six).ok();
-    assert_eq!(run.stdout(), b"six");
-    let err = run.stderr();
-    says(&err, "past 1 cell of pad (the first at offset 5120)");
-    says(&err, "up to 1 message sent before this one has not arrived");
+    let run = bob.decrypt(&["--offset", "0"], &one).ok().quiet();
+    assert_eq!(run.stdout(), b"one");
+    assert_eq!(bob.offset("alice", "k1"), Some(5));
+    assert!(bob_key.gone(0..5) && bob_key.whole_from(5));
 
-    let early = alice.send(&[], b"early");
-    let late = alice.send(&[], b"late");
-    let err = bob.decrypt(&[], &late).ok().stderr();
-    says(&err, "past 1 cell of pad (the first at offset 7168)");
-    bob.decrypt(&[], &early).ok().quiet();
-
-    // An inauthentic message reports nothing and moves nothing.
+    // An inauthentic message moves nothing.
     let _skipped = alice.send(&[], b"skipped");
     let ahead = alice.send(&[], b"ahead");
     let mut forged = ahead.clone();
     *forged.last_mut().unwrap() ^= 1;
     bob.decrypt(&[], &forged).code(1).quiet();
-    assert_eq!(bob.offset("alice", "k1"), Some(9));
-
-    // With the record lost, only cells that still have their pad are counted:
-    // destroyed pad marks what was received.
-    fs::remove_file(bob.dir.join("alice/keys.toml")).unwrap();
-    let run = bob.decrypt(&[], &ahead).ok();
+    assert_eq!(bob.offset("alice", "k1"), Some(5));
+    let run = bob.decrypt(&[], &ahead).ok().quiet();
     assert_eq!(run.stdout(), b"ahead");
-    let err = run.stderr();
-    // `one` (0), `lost` (5120) and `skipped` (9216) never arrived.
-    says(&err, "past 3 cells of pad (the first at offset 0)");
-    assert_eq!(bob.offset("alice", "k1"), Some(11));
-
-    // A new receiving key expects its first message at 0.
-    let (carol, dave) = alice_and_bob("missing-first", "200kB");
-    let _never = carol.encrypt(&[], b"never sent").ok();
-    let first = carol.send(&[], b"first");
-    let err = dave.decrypt(&[], &first).ok().stderr();
-    says(&err, "past 1 cell of pad (the first at offset 0)");
+    assert_eq!(bob.offset("alice", "k1"), Some(7));
 }
 
 #[test]
@@ -383,20 +475,18 @@ fn key_exhaustion_and_bounds() {
     assert_eq!(alice.offset("bob", "k1"), Some(3));
 
     // Cells past the key's three: the partial cell that it ends in, one far
-    // beyond, and `u32::MAX - 1`, the last that any key can have.
+    // beyond, and the last two that an offset can name.
     let mut bad = first.clone();
     for (cell, why) in [
         (3u32, "the key has only 0 bytes (0 B) left at offset 3072"),
         (1000, "offset 1024000 is past the end of the key"),
         (u32::MAX - 1, "is past the end of the key"),
+        (u32::MAX, "offset 4398046510080 is past the end of the key"),
     ] {
         bad[..4].copy_from_slice(&cell.to_le_bytes());
         let err = bob.decrypt(&[], &bad).code(1).stderr();
         assert!(err.contains(why), "cell {cell}: {err}");
     }
-    bad[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-    let err = bob.decrypt(&[], &bad).code(1).stderr();
-    says(&err, "beyond the largest possible key");
     bob.decrypt(&["--offset", "4096"], &first[4..]).code(1);
 
     // A recorded offset past the key's end is listed as such, at 100% used.

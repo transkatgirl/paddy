@@ -45,8 +45,8 @@ fn full_scan_finds_a_sequential_message_that_is_out_of_step() {
         &err,
         "warning: this message is authentic at offset 2048, not at offset 1024",
     );
-    says(&err, "past 1 cell of pad (the first at offset 1024)");
-    says(&err, "needs --offset or --full-scan when it arrives");
+    // Nothing is said about `late`, which hasn't arrived.
+    assert_eq!(err.matches("warning:").count(), 2, "{err}");
     never_says(&err, "error:");
     assert_eq!(bob.offset("alice", "k1"), Some(4));
     assert!(
@@ -62,7 +62,6 @@ fn full_scan_finds_a_sequential_message_that_is_out_of_step() {
     let err = run.stderr();
     says(&err, "can't be decrypted at offset 5120");
     says(&err, "authentic at offset 1024, not at offset 5120");
-    never_says(&err, "has not arrived");
     assert_eq!(bob.offset("alice", "k1"), Some(5));
     assert!(bob_key.gone(0..5) && bob_key.whole(5..195));
 
@@ -129,9 +128,8 @@ fn full_scan_finds_an_unordered_message_whose_offset_is_wrong() {
     let state = bob.keys_toml("alice");
 
     // Wrong offsets: a cell with other pad, one whose pad is gone, the last
-    // cell of the key (no room for two), cells past the end of the key, and
-    // the last two that an offset can name, where two cells would run past
-    // the end of the largest key.
+    // cell of the key (no room for two), and cells past the end of the key,
+    // up to the last that an offset can name.
     for (cell, why) in [
         (10, "message failed authentication"),
         (0, "the pad at offset 0 is erased (all zeros)"),
@@ -141,8 +139,8 @@ fn full_scan_finds_an_unordered_message_whose_offset_is_wrong() {
         ),
         (1000, "past the end of the key"),
         (u32::MAX - 2, "past the end of the key"),
-        (u32::MAX - 1, "beyond the largest possible key"),
-        (u32::MAX, "beyond the largest possible key"),
+        (u32::MAX - 1, "past the end of the key"),
+        (u32::MAX, "past the end of the key"),
     ] {
         key.restore_all();
         bob.set_keys_toml("alice", &state);
@@ -176,6 +174,33 @@ fn full_scan_finds_an_unordered_message_whose_offset_is_wrong() {
     assert_eq!(run.stdout(), vec![2; 1000]);
     assert_eq!(bob.decrypt(&[], &c).ok().stdout(), b"c");
     assert_eq!(bob.offset("alice", "k1"), Some(4));
+}
+
+/// A message in a file is read again for every cell where it is tried, with
+/// that cell in place of the offset that it states.
+#[test]
+fn full_scan_tries_a_message_that_is_read_from_a_file() {
+    let (alice, bob) = alice_and_bob("scan-file", "200kB");
+    let key = bob.receiving_key();
+    let _a = alice.send(&[], b"a");
+    // Two cells, at offset 1024.
+    let mut damaged = alice.send(&[], &[2; 1000]);
+    damaged[..4].copy_from_slice(&10u32.to_le_bytes());
+    fs::write(bob.file("damaged.enc"), &damaged).unwrap();
+
+    let err = bob.decrypt(&["damaged.enc"], b"").refused();
+    says(&err, "message failed authentication");
+    assert!(key.intact());
+    let run = bob.decrypt(&["damaged.enc", "--full-scan"], b"").ok();
+    assert_eq!(run.stdout(), vec![2; 1000]);
+    says(
+        &run.stderr(),
+        "warning: this message is authentic at offset 1024, not at offset 10240",
+    );
+    assert!(key.whole(0..1) && key.gone(1..3) && key.whole_from(3));
+    assert_eq!(bob.offset("alice", "k1"), Some(3));
+    // The file is as it came.
+    assert_eq!(fs::read(bob.file("damaged.enc")).unwrap(), damaged);
 }
 
 #[test]
@@ -215,8 +240,6 @@ fn full_scan_starts_from_an_offset_that_was_given() {
         "can't be decrypted at offset 0: message failed authentication",
     );
     says(&err, "authentic at offset 3072, not at offset 0");
-    // No warning about messages that haven't arrived: a key file has no
-    // stored offset for this one to be past.
     assert_eq!(err.matches("warning:").count(), 2, "{err}");
 
     let run = decrypt(&["--offset", "1024000", "--full-scan"], &two).ok();
@@ -294,12 +317,15 @@ fn full_scan_finishes_an_interrupted_destruction_where_it_finds_one() {
     bob_key.restore(0..3);
     bob_key.zero_mac_keys(&[2]);
 
-    // A forgery is authentic nowhere, so none of that pad is destroyed.
+    // A forgery is authentic nowhere, so nothing is written to the key: not
+    // even to the cell that has lost its MAC bytes, which the scan passes
+    // over.
+    let interrupted = bob_key.read();
     let mut forged = x.clone();
     forged[30] ^= 1;
     let err = bob.decrypt(SCAN, &forged).refused();
     says(&err, "--full-scan did not find this message");
-    assert!(bob_key.whole(0..2));
+    assert!(bob_key.read() == interrupted, "the key was written to");
 
     let err = bob.decrypt(SCAN, &x).refused();
     says(
@@ -312,6 +338,7 @@ fn full_scan_finishes_an_interrupted_destruction_where_it_finds_one() {
          (all zeros)",
     );
     says(&err, "was interrupted while erasing");
+    never_says(&err, "did not find");
     assert!(bob_key.gone(0..4) && bob_key.whole_from(4));
     assert_eq!(bob.offset("alice", "k1"), Some(4));
 
@@ -338,7 +365,6 @@ fn full_scan_does_not_look_for_a_message_that_is_authentic_where_it_is_tried() {
     // Asserts that the message is refused as authentic at `at`, and that
     // afterwards `cells` are gone and the cells after them unchanged.
     let refused = |flags: &[&str], message: &[u8], at: usize, cells: Range<usize>| {
-        let state = bob.keys_toml("alice");
         let err = bob.decrypt(flags, message).refused();
         let gone = (cells.end - 1) * 1024;
         assert!(
@@ -356,13 +382,15 @@ fn full_scan_does_not_look_for_a_message_that_is_authentic_where_it_is_tried() {
             bob_key.gone(cells.clone()) && bob_key.whole_from(cells.end),
             "{flags:?}"
         );
-        assert_eq!(bob.keys_toml("alice"), state, "{flags:?}");
     };
 
-    bob.set_keys_toml("alice", "[recv]\n");
+    // The stored offset moves past a message that was authentic, as if it
+    // had been decrypted: its sender's next one starts after it.
     for flags in [&[][..], &["--full-scan"]] {
+        bob.set_keys_toml("alice", "[recv]\n");
         interrupt(0..3);
         refused(flags, &unordered, 0, 0..3);
+        assert_eq!(bob.offset("alice", "k1"), Some(3));
     }
 
     // The stored offset is just past the sequential message, as when it was
@@ -374,6 +402,7 @@ fn full_scan_does_not_look_for_a_message_that_is_authentic_where_it_is_tried() {
     ] {
         interrupt(3..6);
         refused(flags, &sequential, 3072, 3..6);
+        assert_eq!(bob.offset("alice", "k1"), Some(6));
     }
     interrupt(3..6);
     let before = bob_key.read();

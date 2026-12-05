@@ -113,7 +113,7 @@ impl Card {
     }
 }
 
-/// The contents of `keys.toml`: per-key offsets in cells (see `message`), so
+/// The contents of `keys.toml`: per-key offsets in cells (see `pad::cell_offset`), so
 /// an entry of 3 is byte 3072 of the key. A `u32` reaches the end of the
 /// largest key.
 ///
@@ -508,7 +508,9 @@ impl LockedKeys<'_> {
     /// Advances a key's recorded offset to `cell` and saves. A record never
     /// moves backwards.
     ///
-    /// Must precede the use or destruction of the pad it accounts for.
+    /// Follows the erasure of the pad that it accounts for. A run that is cut
+    /// off in between leaves the record behind, which shows: the pad there
+    /// is erased, and erased pad is refused.
     pub fn advance(&mut self, kind: KeyKind, key: &Name, cell: u32) -> Result<()> {
         if self.get(kind, key).is_none_or(|recorded| recorded < cell) {
             self.keys.set(kind, key, Some(cell));
