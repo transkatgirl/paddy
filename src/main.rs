@@ -1,46 +1,355 @@
-//! Paddy: information-theoretically secure encryption and authentication.
+/*
 
-// `fsutil` needs platform-specific APIs to keep keys private and to tell
-// files apart. Building without them would leave keys readable by anyone.
-#[cfg(not(any(unix, windows)))]
-compile_error!("paddy supports Unix and Windows only");
+Limitations:
+- PAD MUST BE TRULY RANDOM
+    - Do not use OS randomness as your sole randomness source; It should only be used to whiten a TRNG
+- DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
+    - Exclude pads from snapshots and backups
+- Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
+- Decrypting without require offset has worst-case cost of O(Pad*Input)
+    - Pads > 8MiB use send offset + require offset by default
+- Broken or closed stdout will still erase pad
 
-mod armor;
-mod cli;
-mod commands;
-mod entropy;
-mod fsutil;
-mod interrupt;
-mod label;
-mod pad;
-mod paper;
-mod quality;
-mod store;
-#[cfg(test)]
-mod testutil;
-mod transfer;
-mod ui;
-mod units;
+*/
 
-use clap::Parser;
-use cli::{Cli, Command};
-use std::process::ExitCode;
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    fmt::{self, Display, Formatter},
+    fs::{File, OpenOptions},
+    io::{self, ErrorKind, Read, Write},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+};
+
+use fs4::{FileExt, TryLockError};
+use rand::{RngReader, rngs::SysRng};
+use rdrand::RdSeed;
+
+use paddy::{CELL_SIZE, Pad, decode_offset_message, encode_offset_message};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Source {
+    Path(PathBuf),
+    Stdin,
+    RdSeed,
+    GetRandom,
+}
+
+impl Source {
+    fn canonicalize(&self) -> io::Result<Self> {
+        let mut output = self.clone();
+
+        if let Self::Path(path) = &mut output {
+            *path = path
+                .canonicalize()
+                .or_else(|_| std::path::absolute(&path))?;
+        }
+
+        Ok(output)
+    }
+    fn into_reader(self) -> io::Result<Box<dyn Read + Send>> {
+        Ok(match self {
+            Source::Path(path) => Box::new(File::open(&path)?),
+            Source::Stdin => Box::new(io::stdin()),
+            Source::RdSeed => Box::new(RngReader(RdSeed::new().map_err(|_| ErrorKind::NotFound)?)),
+            Source::GetRandom => Box::new(RngReader(SysRng)),
+        })
+    }
+}
+
+impl Display for Source {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => f.write_str(&path.to_string_lossy()),
+            Self::Stdin => f.write_str("stdin"),
+            Self::RdSeed => f.write_str("rdseed"),
+            Self::GetRandom => f.write_str("getrandom"),
+        }
+    }
+}
+
+impl From<OsString> for Source {
+    fn from(value: OsString) -> Self {
+        match value.to_str() {
+            Some("-") | Some("stdin") => Self::Stdin,
+            Some("rdseed") => Self::RdSeed,
+            Some("getrandom") => Self::GetRandom,
+            _ => Self::Path(PathBuf::from(value)),
+        }
+    }
+}
+
+fn generate(
+    path: impl AsRef<Path>,
+    sources: impl ExactSizeIterator<Item = OsString>,
+    megabytes: u32,
+) -> io::Result<()> {
+    const BLOCK_SIZE: usize = CELL_SIZE * 64;
+
+    let path = path.as_ref();
+
+    let mut sources = {
+        let mut items = Vec::with_capacity(sources.len());
+        let mut item_set = HashSet::with_capacity(sources.len());
+
+        for source in sources.map(Source::from) {
+            let canonicalized = source.canonicalize()?;
+
+            if item_set.insert(canonicalized.clone()) {
+                eprintln!("source: {canonicalized}");
+
+                items.push(([0u8; BLOCK_SIZE], source.into_reader()?));
+            }
+        }
+
+        items
+    };
+
+    eprintln!("pad: {}", path.to_string_lossy());
+
+    let mut file = OpenOptions::new()
+        .read(false)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+
+    if let Err(error) = FileExt::try_lock(&file) {
+        return Err(match error {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("file is locked by another process: {}", path.display()),
+            ),
+            TryLockError::Error(e) => io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to acquire exclusive lock on {}: {e}",
+                    path.display()
+                ),
+            ),
+        });
+    }
+
+    for i in 0..(megabytes.saturating_mul(16)) {
+        if i % 16 == 0 {
+            eprintln!("generating {}/{megabytes} MiB...", (i / 16) + 1);
+        }
+
+        thread::scope(|s| {
+            let handles = sources
+                .iter_mut()
+                .map(|source| s.spawn(|| source.1.read_exact(&mut source.0)))
+                .collect::<Vec<_>>();
+
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+
+            Ok::<_, io::Error>(())
+        })?;
+
+        let mut block = [0u8; BLOCK_SIZE];
+
+        for (buffer, _) in sources.iter() {
+            for (p, s) in block.iter_mut().zip(buffer.iter().copied()) {
+                *p ^= s;
+            }
+        }
+
+        file.write_all(&block)?;
+    }
+
+    file.sync_data()?;
+
+    Ok(())
+}
+
+const USAGE: &str = "usage:
+    paddy encrypt <pad file> (send offset?) (minimum length)
+    paddy decrypt <pad file> (require offset?)
+    paddy generate <pad file> <megabytes> <sources ...>";
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Contacts(cmd) => commands::contacts::run(cmd),
-        Command::Keys { username, action } => commands::keys::run(&username, action),
-        Command::Generate(args) => commands::generate::run(args),
-        // Ctrl-C is taken over for these two, which can reach a point where
-        // stopping would lose a message.
-        Command::Encrypt(args) => interrupt::install().and_then(|()| commands::encrypt::run(args)),
-        Command::Decrypt(args) => interrupt::install().and_then(|()| commands::decrypt::run(args)),
+    let mut args = env::args_os().skip(1);
+
+    let mode = args.next().and_then(|a| a.into_string().ok());
+
+    let Some(path) = args.next() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e:#}");
+
+    let encrypt = match mode.as_deref() {
+        Some("generate") => {
+            let Some(cells) = args
+                .next()
+                .and_then(|a| a.into_string().ok())
+                .and_then(|a| a.parse::<NonZeroU32>().ok())
+                .map(u32::from)
+            else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+
+            if args.len() < 1 {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+
+            return if let Err(error) = generate(path, args, cells) {
+                eprintln!("I/O error: {error}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+        Some("encrypt") => true,
+        Some("decrypt") => false,
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let offset_mode = match args
+        .next()
+        .map(|a| a.into_string().ok().and_then(|a| a.parse::<bool>().ok()))
+    {
+        Some(Some(a)) => Some(a),
+        None => None,
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let min_length = if encrypt {
+        match args.next().map(|a| {
+            a.into_string()
+                .ok()
+                .and_then(|a| a.parse::<NonZeroU32>().ok())
+                .map(u32::from)
+        }) {
+            Some(Some(a)) => Some(a),
+            None => None,
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
+    if args.len() > 0 {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+
+    eprintln!("pad: {}", path.to_string_lossy());
+
+    let mut pad = match Pad::open(path) {
+        Ok(pad) => pad,
+        Err(error) => {
+            eprintln!("error opening pad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut input = Vec::new();
+    if let Err(error) = io::stdin().read_to_end(&mut input) {
+        eprintln!("failed to read from stdin: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let offset_mode = offset_mode.unwrap_or_else(|| pad.len() > 1024 * 8);
+
+    let output = match encrypt {
+        true => {
+            eprintln!(
+                "encrypting {} bytes (send_offset: {}, min_length: {:?})...",
+                input.len(),
+                offset_mode,
+                min_length,
+            );
+
+            pad.encrypt(input, min_length).map(|mut output| {
+                if offset_mode {
+                    output.data = encode_offset_message(output.data, output.offset)
+                }
+
+                output
+            })
+        }
+        false => {
+            eprintln!(
+                "decrypting {} bytes (require_offset: {})...",
+                input.len(),
+                offset_mode
+            );
+
+            let (data, offset) = decode_offset_message(input);
+
+            if offset.is_none() && offset_mode {
+                eprintln!("unable to decode message footer");
+                return ExitCode::FAILURE;
+            }
+
+            match pad.decrypt(&data, offset) {
+                Ok(output) => Ok(output),
+                Err(error)
+                    if offset.is_some()
+                        && !offset_mode
+                        && error != "input length is invalid"
+                        && error != "input is too large" =>
+                {
+                    pad.decrypt(data, None)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    };
+
+    match output {
+        Ok(output) => {
+            if let Err(error) = pad.sync() {
+                eprintln!("error syncing pad: {error}");
+                return ExitCode::FAILURE;
+            };
+
+            if encrypt {
+                eprintln!(
+                    "offset: {}/{} ({:.2}%)\nconsumed: {} ({:.2}%)\n",
+                    output.offset,
+                    pad.len(),
+                    (output.offset as f64 / pad.len() as f64) * 100.0,
+                    output.cells,
+                    (output.cells as f64 / pad.len() as f64) * 100.0,
+                );
+            } else {
+                eprintln!(
+                    "offset: {}/{}\nconsumed: {} ({:.2}%)\n",
+                    output.offset,
+                    pad.len(),
+                    output.cells,
+                    (output.cells as f64 / pad.len() as f64) * 100.0,
+                );
+            }
+
+            let mut stdout = io::stdout().lock();
+
+            if let Err(error) = stdout.write_all(&output.data).and_then(|_| stdout.flush()) {
+                eprintln!("failed to write to stdout: {error}");
+                return ExitCode::FAILURE;
+            }
+
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", error);
             ExitCode::FAILURE
         }
     }

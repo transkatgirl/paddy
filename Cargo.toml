@@ -1,43 +1,19 @@
 [package]
-name = "paddy"
-version = "0.1.0"
-edition = "2024"
+name        = "paddy"
+version     = "0.1.0"
+edition     = "2024"
 description = "Information-theoretically secure encryption and authentication"
-license = "Unlicense"
+license     = "Unlicense"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-ctrlc = "3"
-openentropy-tests = { path = "openentropy-tests" }
-paddy_core = { path = "paddy_core" }
-serde = { version = "1", features = ["derive"] }
-statrs = "0.18"
-toml = "1"
+arrayref = "0.3.9"
+ctutils  = "0.4.9"
+fs4      = "1.1.1"
+memmap2  = "0.9.12"
+polyval  = "0.7.3"
 
-[dev-dependencies]
-getrandom = "0.4"
-
-# Used by src/fsutil/windows.rs.
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
+rdrand = "0.9.0"
+rand = { version = "0.10.4", default-features = false, features = [
+	"std",
+	"sys_rng",
 ] }
-
-[workspace]
-members = ["openentropy-tests", "paddy_core"]
-# `cargo build` and `cargo test` cover the command and the message format
-# that it is built on. `--workspace` adds the fork of the randomness tests.
-default-members = [".", "paddy_core"]
-
-# The randomness test battery is far too slow unoptimized, so optimize it and
-# all dependencies in dev/test builds too. "*" doesn't match workspace members,
-# so the fork is listed by name.
-[profile.dev.package."*"]
-opt-level = 3
-
-[profile.dev.package.openentropy-tests]
-opt-level = 3
