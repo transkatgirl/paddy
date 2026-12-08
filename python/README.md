@@ -1,7 +1,7 @@
 # Paddy
 
-Information-theoretically secure encryption and authentication, with contact
-and key management.
+Information-theoretically secure encryption and authentication with contact
+and key management (written by Claude Fable & Claude Opus).
 
 Paddy encrypts messages with one-time pads and authenticates them with
 Wegman-Carter tags. Its security rests on the key being truly random, secret

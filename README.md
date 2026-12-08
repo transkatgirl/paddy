@@ -18,6 +18,8 @@ pip install -e python/
 
 After installing, read the [wrapper's README](./python/README.md).
 
+---
+
 > [!IMPORTANT]
 > This application has recently been rewritten, at the cost of backwards compatibility.
 >
