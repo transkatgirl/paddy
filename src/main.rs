@@ -43,22 +43,22 @@ fn generate(
             let canonicalized = source.canonicalize()?;
 
             if paths.insert(canonicalized.clone()) {
-                items.push(([0u8; BLOCK_SIZE], File::open(source)?));
-
                 eprintln!("source: {}", canonicalized.to_string_lossy());
+
+                items.push(([0u8; BLOCK_SIZE], File::open(source)?));
             }
         }
 
         items
     };
 
+    eprintln!("pad: {}", path.to_string_lossy());
+
     let mut file = OpenOptions::new()
         .read(false)
         .write(true)
         .create_new(true)
         .open(path)?;
-
-    eprintln!("pad: {}", path.to_string_lossy());
 
     if let Err(error) = FileExt::try_lock(&file) {
         return Err(match error {
@@ -189,7 +189,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut pad = match Pad::open(&path) {
+    eprintln!("pad: {}", path.to_string_lossy());
+
+    let mut pad = match Pad::open(path) {
         Ok(pad) => pad,
         Err(error) => {
             eprintln!("error opening pad: {error}");
@@ -206,14 +208,13 @@ fn main() -> ExitCode {
     let output = match encrypt {
         true => {
             eprintln!(
-                "pad: {}\nencrypting {} bytes (send_offset: {}, min_length: {:?})...",
-                path.to_string_lossy(),
+                "encrypting {} bytes (send_offset: {}, min_length: {:?})...",
                 input.len(),
                 offset_mode,
                 min_length,
             );
 
-            pad.encrypt(&input, min_length).map(|mut output| {
+            pad.encrypt(input, min_length).map(|mut output| {
                 if offset_mode {
                     output.data = encode_offset_message(output.data, output.offset)
                 }
@@ -223,8 +224,7 @@ fn main() -> ExitCode {
         }
         false => {
             eprintln!(
-                "pad: {}\ndecrypting {} bytes (require_offset: {})...",
-                path.to_string_lossy(),
+                "decrypting {} bytes (require_offset: {})...",
                 input.len(),
                 offset_mode
             );
@@ -236,7 +236,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            pad.decrypt(&data, offset)
+            pad.decrypt(data, offset)
         }
     };
 

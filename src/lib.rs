@@ -134,9 +134,11 @@ where
     }
     pub fn encrypt(
         &mut self,
-        data: &[u8],
+        data: impl AsRef<[u8]>,
         min_length: Option<u32>,
     ) -> Result<PadOperationOutput, String> {
+        let data = data.as_ref();
+
         let length = u32::try_from(data.len())
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
         let padme = |length: usize| {
@@ -171,9 +173,11 @@ where
     }
     pub fn decrypt(
         &mut self,
-        data: &[u8],
+        data: impl AsRef<[u8]>,
         offset: Option<u32>,
     ) -> Result<PadOperationOutput, String> {
+        let data = data.as_ref();
+
         let body = data
             .len()
             .checked_sub(TAG_SIZE)
