@@ -1,3 +1,15 @@
+/*
+
+Limitations:
+- PAD MUST BE TRULY RANDOM
+    - Do not use /dev/(u)random as your sole randomness source; It should only be used to whiten a TRNG
+- DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
+- Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
+- Decrypting without require offset has worst-case cost of O(Pad*Input)
+- Broken or closed stdout will still erase pad
+
+*/
+
 use std::{
     env,
     ffi::OsString,
@@ -86,7 +98,7 @@ fn generate(
 
 const USAGE: &str = "usage:
     paddy encrypt <pad file> (send offset?)
-    paddy decrypt <pad file>
+    paddy decrypt <pad file> (require offset?)
     paddy generate <pad file> <megabytes> <sources ...>";
 
 fn main() -> ExitCode {
@@ -130,20 +142,16 @@ fn main() -> ExitCode {
         }
     };
 
-    let send_offset = if encrypt {
-        match args
-            .next()
-            .map(|a| a.into_string().ok().and_then(|a| a.parse::<bool>().ok()))
-        {
-            Some(Some(a)) => a,
-            None => false,
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
+    let offset_mode = match args
+        .next()
+        .map(|a| a.into_string().ok().and_then(|a| a.parse::<bool>().ok()))
+    {
+        Some(Some(a)) => a,
+        None => false,
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
         }
-    } else {
-        false
     };
 
     if args.len() > 0 {
@@ -167,7 +175,7 @@ fn main() -> ExitCode {
 
     let output = match encrypt {
         true => pad.encrypt(&input).map(|(offset, output)| {
-            if send_offset {
+            if offset_mode {
                 encode_offset_message(output, offset)
             } else {
                 output
@@ -175,6 +183,11 @@ fn main() -> ExitCode {
         }),
         false => {
             let (data, offset) = decode_offset_message(input);
+
+            if offset.is_none() && offset_mode {
+                eprintln!("unable to decode message footer");
+                return ExitCode::FAILURE;
+            }
 
             pad.decrypt(&data, offset).map(|(_, output)| output)
         }
