@@ -14,12 +14,6 @@ dependencies = [
 	"randeval>=0.1",
 ]
 
-[project.optional-dependencies]
-# RDRAND is x86-only, and the package fails to build elsewhere.
-rdrand = [
-	"rdrand>=1.5",
-]
-
 [project.scripts]
 paddy = "paddy.cli:main"
 

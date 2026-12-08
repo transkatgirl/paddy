@@ -4,6 +4,7 @@ Layout (rooted at ~/paddy, or $PADDY_HOME if set):
 
     <username>/card.json      optional contact card fields
     <username>/offsets.json   {"send": {keyname: next offset}, "recv": {keyname: next offset}}
+    <username>/.lock          locked while offsets.json is read, changed and written
     <username>/send/<keyname> sending (encryption) keys
     <username>/recv/<keyname> receiving (decryption) keys
 """
@@ -12,23 +13,25 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import fcntl
 import json
 import os
 import re
 import shutil
-import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
-from . import armor
+from . import armor, interrupts, osutil
 from .errors import PaddyError
 
 # Pads are split into cells; see CELL_SIZE and KEY_SIZE in src/lib.rs. A cell is
 # spent once its first KEY_SIZE bytes (the MAC key) have been zeroed.
 CELL_SIZE = 1024
 MAC_KEY_SIZE = 32
+
+# The core counts cells in a u32, so it uses at most this many of a key (see Pad::len in src/lib.rs).
+MAX_KEY_CELLS = (1 << 32) - 1
+MAX_KEY_SIZE = MAX_KEY_CELLS * CELL_SIZE
 
 # The core enables send offsets by default for pads larger than 8 MiB.
 SEND_OFFSET_THRESHOLD_CELLS = 8 * 1024
@@ -97,7 +100,7 @@ def atomic_file(path: Path, *, discard: Callable[[Path], None] = os.unlink) -> I
     key material).
     """
     try:
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        fd, tmp = osutil.create_private_temp_file(path.parent, f".{path.name}.", ".tmp")
     except OSError as error:
         raise PaddyError(f"cannot write to {path}: {error.strerror}") from None
     try:
@@ -108,43 +111,46 @@ def atomic_file(path: Path, *, discard: Callable[[Path], None] = os.unlink) -> I
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
-            discard(Path(tmp))
+            discard(tmp)
         raise
 
 
 @contextlib.contextmanager
 def key_lock(file: BinaryIO, path: Path, *, exclusive: bool) -> Iterator[None]:
-    """Take the same advisory lock the core holds while it uses a pad, failing if it is busy."""
+    """Take the same lock the core holds while it uses a pad, failing if it is busy."""
     try:
-        fcntl.flock(file.fileno(), (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        osutil.lock(file.fileno(), exclusive=exclusive, blocking=False)
     except BlockingIOError:
         raise PaddyError(f"key is in use by another process: {path}") from None
     try:
         yield
     finally:
-        fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+        osutil.unlock(file.fileno())
 
 
 def wipe(path: Path) -> None:
-    """Overwrite a key file with zeros, then delete it.
+    """Overwrite a key file with zeros, then delete it. Ctrl-C doesn't cut this short.
 
     This is best effort: copy-on-write filesystems and SSD wear levelling can keep old
     blocks around, which is why keys should be stored on an encrypted volume.
     """
-    with open(path, "r+b") as file, key_lock(file, path, exclusive=True):
-        remaining = os.fstat(file.fileno()).st_size
-        zeros = memoryview(bytes(1 << 20))
-        while remaining:
-            remaining -= file.write(zeros[: min(remaining, len(zeros))])
-        file.flush()
-        os.fsync(file.fileno())
+    with interrupts.deferred(f"erasing {path}: finishing first, so that none of the key is left behind"):
+        with open(path, "r+b") as file, key_lock(file, path, exclusive=True):
+            remaining = os.fstat(file.fileno()).st_size
+            zeros = memoryview(bytes(1 << 20))
+            while remaining:
+                remaining -= file.write(zeros[: min(remaining, len(zeros))])
+            file.flush()
+            os.fsync(file.fileno())
+        # Once closed, as Windows can't delete an open file. A process that opens it meanwhile
+        # finds zeros, which the core treats as used pad.
         os.unlink(path)
 
 
 def copy_key(source: Path, destination: Path, *, armored: bool, checksum: bool) -> None:
     """Export a key to a new file (never overwriting), optionally ASCII-armored."""
     try:
-        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = osutil.create_private_file(destination)
     except FileExistsError:
         raise PaddyError(f"{destination} already exists; refusing to overwrite it") from None
     except OSError as error:
@@ -202,14 +208,19 @@ class Contact:
         return self
 
     def create(self, card: dict[str, str]) -> None:
-        home().mkdir(mode=0o700, parents=True, exist_ok=True)
+        osutil.make_private_dirs(home())
         try:
-            self.path.mkdir(mode=0o700)
+            osutil.make_private_dir(self.path)
         except FileExistsError:
             raise PaddyError(f"contact already exists: {self.username}") from None
-        for kind in KINDS:
-            (self.path / kind).mkdir(mode=0o700)
         self.save_card(card)
+
+    def delete(self) -> None:
+        """Delete the contact, securely erasing its keys first."""
+        for kind in KINDS:
+            for keyname in self.keys(kind):
+                wipe(self.key_path(kind, keyname))
+        shutil.rmtree(self.path)
 
     # -- card ---------------------------------------------------------------------------
 
@@ -243,12 +254,28 @@ class Contact:
             raise PaddyError(f"{self.username} has no {KIND_LABELS[kind]} key named {keyname}{hint}")
         return path
 
-    def require_no_key(self, kind: str, keyname: str) -> Path:
-        """The path for a new key, which must not already exist."""
+    def new_key_path(self, kind: str, keyname: str) -> Path:
+        """Claim the path for a new key, which must not already exist.
+
+        Creates the key's directory, and forgets any usage still recorded under its name from
+        an earlier key, which would otherwise be attributed to the new one.
+        """
         path = self.key_path(kind, keyname)
         if path.exists():
             raise PaddyError(f"{self.username} already has a {KIND_LABELS[kind]} key named {keyname}")
+        with contextlib.suppress(FileExistsError):
+            osutil.make_private_dir(path.parent)
+        self._forget_usage(kind, keyname)
         return path
+
+    def rename_key(self, kind: str, old: str, new: str) -> None:
+        os.rename(self.key_path(kind, old), self.new_key_path(kind, new))
+        self._rename_usage(kind, old, new)
+
+    def delete_key(self, kind: str, keyname: str) -> None:
+        """Securely erase a key."""
+        wipe(self.key_path(kind, keyname))
+        self._forget_usage(kind, keyname)
 
     def require_any_key(self, kinds: tuple[str, ...], keyname: str) -> list[str]:
         """Which of `kinds` have a key named `keyname`; at least one must."""
@@ -278,26 +305,43 @@ class Contact:
             data = {}
         except json.JSONDecodeError as error:
             raise PaddyError(f"{self.offsets_path} is invalid: {error}") from None
+        if not isinstance(data, dict):
+            raise PaddyError(f"{self.offsets_path} is invalid: it must be a JSON object")
 
-        offsets: dict[str, dict[str, int]] = {kind: {} for kind in KINDS}
+        offsets: dict[str, dict[str, int]] = {}
         for kind in KINDS:
             mapping = data.get(kind, {})
             if not isinstance(mapping, dict) or not all(
                 isinstance(value, int) and value >= 0 for value in mapping.values()
             ):
                 raise PaddyError(f"{self.offsets_path} is invalid: {kind!r} must map keynames to offsets")
-            offsets[kind] = dict(mapping)
+            offsets[kind] = mapping
         return offsets
 
     @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the contact's lock, waiting for it if need be.
+
+        It is a lock file rather than the directory itself, which Windows can't open.
+        """
+        flags = os.O_RDWR | os.O_CREAT | osutil.O_BINARY | osutil.O_NOINHERIT
+        fd = os.open(self.path / ".lock", flags, 0o600)
+        try:
+            osutil.lock(fd, exclusive=True, blocking=True)
+            try:
+                yield
+            finally:
+                osutil.unlock(fd)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
     def _edit_offsets(self) -> Iterator[dict[str, dict[str, int]]]:
-        """Read-modify-write offsets.json while holding a lock on the contact directory.
+        """Read-modify-write offsets.json while holding the contact's lock.
 
         The file is only rewritten if the offsets changed.
         """
-        fd = os.open(self.path, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with self._locked():
             offsets = self.load_offsets()
             original = copy.deepcopy(offsets)
             yield offsets
@@ -305,19 +349,17 @@ class Contact:
                 text = json.dumps(offsets, indent=2, sort_keys=True) + "\n"
                 with atomic_file(self.offsets_path) as file:
                     file.write(text.encode("utf-8"))
-        finally:
-            os.close(fd)
 
     def record_usage(self, kind: str, keyname: str, next_offset: int) -> None:
         """Track the high-water mark (in cells) of a key's usage."""
         with self._edit_offsets() as offsets:
             offsets[kind][keyname] = max(offsets[kind].get(keyname, 0), next_offset)
 
-    def forget_usage(self, kind: str, keyname: str) -> None:
+    def _forget_usage(self, kind: str, keyname: str) -> None:
         with self._edit_offsets() as offsets:
             offsets[kind].pop(keyname, None)
 
-    def rename_usage(self, kind: str, old: str, new: str) -> None:
+    def _rename_usage(self, kind: str, old: str, new: str) -> None:
         with self._edit_offsets() as offsets:
             if old in offsets[kind]:
                 offsets[kind][new] = offsets[kind].pop(old)

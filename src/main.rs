@@ -2,7 +2,7 @@
 
 Limitations:
 - PAD MUST BE TRULY RANDOM
-    - Do not use /dev/(u)random as your sole randomness source; It should only be used to whiten a TRNG
+    - Do not use OS randomness as your sole randomness source; It should only be used to whiten a TRNG
 - DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
     - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
@@ -16,8 +16,9 @@ use std::{
     collections::HashSet,
     env,
     ffi::OsString,
+    fmt::{self, Display, Formatter},
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -25,8 +26,62 @@ use std::{
 };
 
 use fs4::{FileExt, TryLockError};
+use rand::{RngReader, rngs::SysRng};
+use rdrand::RdSeed;
 
 use paddy::{CELL_SIZE, Pad, decode_offset_message, encode_offset_message};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Source {
+    Path(PathBuf),
+    Stdin,
+    RdSeed,
+    GetRandom,
+}
+
+impl Source {
+    fn canonicalize(&self) -> io::Result<Self> {
+        let mut output = self.clone();
+
+        if let Self::Path(path) = &mut output {
+            *path = path
+                .canonicalize()
+                .or_else(|_| std::path::absolute(&path))?;
+        }
+
+        Ok(output)
+    }
+    fn into_reader(self) -> io::Result<Box<dyn Read + Send>> {
+        Ok(match self {
+            Source::Path(path) => Box::new(File::open(&path)?),
+            Source::Stdin => Box::new(io::stdin()),
+            Source::RdSeed => Box::new(RngReader(RdSeed::new().map_err(|_| ErrorKind::NotFound)?)),
+            Source::GetRandom => Box::new(RngReader(SysRng)),
+        })
+    }
+}
+
+impl Display for Source {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => f.write_str(&path.to_string_lossy()),
+            Self::Stdin => f.write_str("stdin"),
+            Self::RdSeed => f.write_str("rdseed"),
+            Self::GetRandom => f.write_str("getrandom"),
+        }
+    }
+}
+
+impl From<OsString> for Source {
+    fn from(value: OsString) -> Self {
+        match value.to_str() {
+            Some("-") => Self::Stdin,
+            Some("rdseed") => Self::RdSeed,
+            Some("getrandom") => Self::GetRandom,
+            _ => Self::Path(PathBuf::from(value)),
+        }
+    }
+}
 
 fn generate(
     path: impl AsRef<Path>,
@@ -39,15 +94,15 @@ fn generate(
 
     let mut sources = {
         let mut items = Vec::with_capacity(sources.len());
-        let mut paths = HashSet::with_capacity(sources.len());
+        let mut item_set = HashSet::with_capacity(sources.len());
 
-        for source in sources.map(PathBuf::from) {
+        for source in sources.map(Source::from) {
             let canonicalized = source.canonicalize()?;
 
-            if paths.insert(canonicalized.clone()) {
-                eprintln!("source: {}", canonicalized.to_string_lossy());
+            if item_set.insert(canonicalized.clone()) {
+                eprintln!("source: {canonicalized}");
 
-                items.push(([0u8; BLOCK_SIZE], File::open(source)?));
+                items.push(([0u8; BLOCK_SIZE], source.into_reader()?));
             }
         }
 
@@ -133,6 +188,7 @@ fn main() -> ExitCode {
                 .next()
                 .and_then(|a| a.into_string().ok())
                 .and_then(|a| a.parse::<NonZeroU32>().ok())
+                .map(u32::from)
             else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -143,7 +199,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
 
-            return if let Err(error) = generate(path, args, cells.into()) {
+            return if let Err(error) = generate(path, args, cells) {
                 eprintln!("I/O error: {error}");
                 ExitCode::FAILURE
             } else {
@@ -171,10 +227,12 @@ fn main() -> ExitCode {
     };
 
     let min_length = if encrypt {
-        match args
-            .next()
-            .map(|a| a.into_string().ok().and_then(|a| a.parse::<u32>().ok()))
-        {
+        match args.next().map(|a| {
+            a.into_string()
+                .ok()
+                .and_then(|a| a.parse::<NonZeroU32>().ok())
+                .map(u32::from)
+        }) {
             Some(Some(a)) => Some(a),
             None => None,
             _ => {

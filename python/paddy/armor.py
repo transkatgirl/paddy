@@ -29,6 +29,10 @@ HEADER_PREFIX = b"--- BEGIN PADDY "
 _HEADER_RE = re.compile(rb"--- BEGIN PADDY ([A-Z]+) ---")
 _CHECKSUM_RE = re.compile(rb"--- CHECKSUM ([0-9A-Fa-f]{8}) ---")
 
+# How much of the start of the input is searched for a BEGIN line. Raw keys are random, so they
+# won't contain one.
+SNIFF_SIZE = 1 << 16
+
 _LINE_BYTES = 48  # encodes to 64 base64 characters
 _CHUNK_BYTES = _LINE_BYTES * 1024
 _DECODE_BATCH = 1 << 16
@@ -136,6 +140,6 @@ def contains_armor(data: bytes) -> bool:
 
 
 def is_armored_file(path: Path) -> bool:
-    """Guess whether a file is armored; raw pads are random, so they won't contain the header."""
+    """Guess whether a file is armored, from its start (see SNIFF_SIZE)."""
     with open(path, "rb") as file:
-        return contains_armor(file.read(1 << 16))
+        return contains_armor(file.read(SNIFF_SIZE))

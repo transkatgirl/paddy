@@ -11,3 +11,9 @@ ctutils  = "0.4.9"
 fs4      = "1.1.1"
 memmap2  = "0.9.12"
 polyval  = "0.7.3"
+
+rdrand = "0.9.0"
+rand = { version = "0.10.4", default-features = false, features = [
+	"std",
+	"sys_rng",
+] }

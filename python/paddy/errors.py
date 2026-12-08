@@ -7,4 +7,4 @@ class CoreFailure(Exception):
 
     def __init__(self, returncode: int) -> None:
         super().__init__(f"core exited with status {returncode}")
-        self.returncode = returncode or 1
+        self.returncode = returncode

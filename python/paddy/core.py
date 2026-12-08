@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import contextlib
-import io
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
+from . import interrupts, osutil
 from .errors import CoreFailure, PaddyError
+
+# Writes the core's input to the pipe, until the core has had enough and closes it.
+Feed = Callable[[BinaryIO], None]
 
 
 @dataclass
@@ -23,12 +26,12 @@ class CoreResult:
     stdout: bytes
     stderr: str
 
-    def usage(self) -> tuple[int, int] | None:
-        """The (offset, cells consumed) the core reported after encrypting or decrypting."""
+    def next_offset(self) -> int | None:
+        """The offset just past the cells the core reported consuming while encrypting or decrypting."""
         offset = re.search(r"^offset: (\d+)/\d+", self.stderr, re.MULTILINE)
         consumed = re.search(r"^consumed: (\d+)", self.stderr, re.MULTILINE)
         if offset and consumed:
-            return int(offset[1]), int(consumed[1])
+            return int(offset[1]) + int(consumed[1])
         return None
 
 
@@ -50,8 +53,8 @@ def find_core() -> str:
 
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
     candidates = [
-        Path(__file__).resolve().parents[2] / "target" / "release" / "paddy",
-        cargo_home / "bin" / "paddy",
+        Path(__file__).resolve().parents[2] / "target" / "release" / osutil.executable("paddy"),
+        cargo_home / "bin" / osutil.executable("paddy"),
     ]
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -64,50 +67,81 @@ def find_core() -> str:
     )
 
 
-def run(args: list[str], stdin: bytes | None = None) -> CoreResult:
+def run(args: list[str], stdin: bytes | Feed | None = None) -> CoreResult:
     """Run the core, relaying its stderr live while also capturing it for parsing.
 
+    `stdin` is the core's input: bytes, or a function that writes it (see Feed).
+
+    The core runs where the terminal's Ctrl-C can't reach it. If Ctrl-C stops this process
+    while the core runs, which interrupts allows only where that is harmless, the core is killed.
     Raises CoreFailure if the core fails.
     """
-    process = subprocess.Popen(
-        [find_core(), *args],
-        stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    command = [find_core(), *args]
+    stdout: list[bytes] = []
     stderr_lines: list[str] = []
+
+    def feed() -> None:
+        assert process.stdin is not None
+        # The core may stop reading before the input ends: it failed, or a generate source has
+        # given it enough. The pipe then breaks.
+        with contextlib.suppress(OSError), process.stdin:
+            if callable(stdin):
+                stdin(process.stdin)
+            else:
+                process.stdin.write(stdin)
+
+    def collect_stdout() -> None:
+        assert process.stdout is not None
+        with process.stdout:
+            stdout.append(process.stdout.read())
 
     def relay_stderr() -> None:
         assert process.stderr is not None
-        for raw in process.stderr:
-            line = raw.decode(errors="replace")
-            stderr_lines.append(line)
-            sys.stderr.write(line)
-            sys.stderr.flush()
+        with process.stderr:
+            for raw in process.stderr:
+                line = raw.decode(errors="replace")
+                stderr_lines.append(line)
+                sys.stderr.write(line)
+                sys.stderr.flush()
 
-    relay = threading.Thread(target=relay_stderr, daemon=True)
+    process: subprocess.Popen[bytes] | None = None
+    threads: list[threading.Thread] = []
     try:
-        relay.start()
-        if stdin is not None:
-            assert process.stdin is not None
-            # The core reads all of its input before writing any output, so feeding it from
-            # this thread can't deadlock. It exits without reading stdin if it can't open the pad.
-            with contextlib.suppress(BrokenPipeError):
-                process.stdin.write(stdin)
-            with contextlib.suppress(BrokenPipeError):
-                process.stdin.close()
-        assert process.stdout is not None
-        stdout = process.stdout.read()
-        relay.join()
-        returncode = process.wait()
+        # A Ctrl-C while the core starts takes effect once `process` is set, so it can be killed.
+        with interrupts.deferred(None):
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **osutil.SEPARATE_PROCESS_GROUP,
+            )
+            workers = [collect_stdout, relay_stderr] + ([feed] if stdin is not None else [])
+            threads = [threading.Thread(target=worker, daemon=True) for worker in workers]
+            for thread in threads:
+                thread.start()
+        returncode = _wait(process)
     except BaseException:
-        process.kill()
-        process.wait()
+        if process is not None:
+            process.kill()
+            process.wait()
         raise
+    finally:
+        for thread in threads:
+            thread.join()
 
     if returncode != 0:
         raise CoreFailure(returncode)
-    return CoreResult(stdout, "".join(stderr_lines))
+    return CoreResult(b"".join(stdout), "".join(stderr_lines))
+
+
+def _wait(process: subprocess.Popen[bytes]) -> int:
+    # Polled: on Windows, a wait without a timeout can't be interrupted by Ctrl-C.
+    while True:
+        try:
+            return process.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def encrypt(pad: Path, plaintext: bytes, *, send_offset: bool, min_length: int | None) -> CoreResult:
@@ -121,45 +155,16 @@ def decrypt(pad: Path, ciphertext: bytes, *, require_offset: bool) -> CoreResult
     return run(["decrypt", str(pad), str(require_offset).lower()], ciphertext)
 
 
-def generate(pad: Path, megabytes: int, sources: list[str]) -> CoreResult:
-    return run(["generate", str(pad), str(megabytes), *sources])
+def generate(pad: Path, megabytes: int, sources: list[str], *, rdseed: bool) -> CoreResult:
+    """Generate a pad from the operating system's generator, XORed with `sources` (absolute paths of
+    files or devices) and, with `rdseed`, the CPU's RDSEED instruction.
 
-
-@contextlib.contextmanager
-def rdrand_source() -> Iterator[str]:
-    """Expose the CPU's RDRAND instruction as a named pipe the core can use as an entropy source.
-
-    A pipe (rather than a temporary file) keeps the random data off the disk.
+    The operating system's generator reaches the core through its stdin, which works on every
+    platform (Windows has no /dev/urandom).
     """
-    try:
-        # rdrand prints a warning to stdout before raising SystemError on unsupported CPUs.
-        with contextlib.redirect_stdout(io.StringIO()):
-            import rdrand
-    except ImportError:
-        raise PaddyError("--rdrand requires the rdrand package (pip install 'paddy[rdrand]')") from None
-    except SystemError:
-        raise PaddyError("--rdrand is unavailable: this CPU does not support the RDRAND instruction") from None
+    return run(["generate", str(pad), str(megabytes), "-", *sources, *(["rdseed"] if rdseed else [])], _os_random)
 
-    generator = rdrand.RdRandom()
-    directory = tempfile.mkdtemp(prefix="paddy-rdrand-")
-    fifo = os.path.join(directory, "rdrand")
-    os.mkfifo(fifo, 0o600)
 
-    def feed() -> None:
-        # Blocks until the core opens the pipe, and stops once the core closes it.
-        with contextlib.suppress(OSError), open(fifo, "wb", buffering=0) as pipe:
-            while True:
-                pipe.write(generator.getrandbytes(1 << 16))
-
-    thread = threading.Thread(target=feed, daemon=True)
-    thread.start()
-    try:
-        yield fifo
-    finally:
-        if thread.is_alive():
-            # If the core never opened the pipe, the feeder is still waiting in open();
-            # briefly open the read end so it wakes up, fails to write, and exits.
-            with contextlib.suppress(OSError):
-                os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
-            thread.join(timeout=5)
-        shutil.rmtree(directory, ignore_errors=True)
+def _os_random(pipe: BinaryIO) -> None:
+    while True:
+        pipe.write(os.urandom(1 << 16))

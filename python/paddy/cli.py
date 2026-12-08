@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,12 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from . import armor, core
+from . import armor, core, interrupts, osutil
 from .errors import CoreFailure, PaddyError
 from .store import (
     CELL_SIZE,
     KIND_LABELS,
     KINDS,
+    MAX_KEY_SIZE,
     SEND_OFFSET_THRESHOLD_CELLS,
     STANDARD_FIELDS,
     Contact,
@@ -31,15 +34,15 @@ from .store import (
     format_size,
     is_valid_name,
     parse_card,
-    validate_name,
     wipe,
 )
 
 MiB = 1 << 20
-_REF_RE = re.compile(r"([a-z0-9]+):([a-z0-9]+)")
 _SIZE_RE = re.compile(r"(\d+)\s*(?:([kmgt])(?:i?b)?)?", re.IGNORECASE)
 _SIZE_UNITS = {None: MiB, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
 _U32_MAX = (1 << 32) - 1
+# The core generates keys in whole MiB.
+MAX_KEY_MIB = MAX_KEY_SIZE // MiB
 
 
 # -- helpers --------------------------------------------------------------------------
@@ -72,8 +75,10 @@ def confirm(question: str, *, assume_yes: bool = False, default: bool = False) -
 
 
 def parse_ref(text: str) -> tuple[str, str] | None:
-    match = _REF_RE.fullmatch(text)
-    return (match[1], match[2]) if match else None
+    username, separator, keyname = text.partition(":")
+    if separator and is_valid_name(username) and is_valid_name(keyname):
+        return username, keyname
+    return None
 
 
 def parse_size(text: str) -> int:
@@ -87,8 +92,13 @@ def parse_size(text: str) -> int:
 def key_size(text: str) -> int:
     """Key size argument, in whole MiB (the unit the core generates in)."""
     size = parse_size(text)
-    if size % MiB or size // MiB > _U32_MAX:
+    if size % MiB:
         raise argparse.ArgumentTypeError(f"invalid key size {text!r}: must be a whole number of MiB")
+    if size > MAX_KEY_MIB * MiB:
+        raise argparse.ArgumentTypeError(
+            f"invalid key size {text!r}: keys can be at most {MAX_KEY_MIB}M ({format_size(MAX_KEY_MIB * MiB)}), "
+            "the most the core can use"
+        )
     return size // MiB
 
 
@@ -111,9 +121,9 @@ def min_length(text: str) -> int:
     return value
 
 
-def checksum_enabled(args: argparse.Namespace, *, default: bool) -> bool:
+def checksum_enabled(args: argparse.Namespace) -> bool:
     if args.checksum is None:
-        return default
+        return args.checksum_default
     if not args.armor:
         raise PaddyError("--checksum/--no-checksum only apply to armored output (--armor)")
     return args.checksum
@@ -130,9 +140,13 @@ def print_table(rows: list[tuple[str, ...]], *, right_aligned: tuple[int, ...] =
 
 
 def run_editor(path: str) -> None:
-    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or osutil.DEFAULT_EDITOR
+    # On Windows, the variable is a cmd command line, where backslashes in paths aren't escapes.
+    command: str | list[str] = f'{editor} "{path}"' if osutil.WINDOWS else [*shlex.split(editor), path]
     try:
-        status = subprocess.run([*shlex.split(editor), path]).returncode
+        # Ctrl-C in the editor is the editor's business.
+        with interrupts.ignored():
+            status = subprocess.run(command, shell=osutil.WINDOWS).returncode
     except FileNotFoundError:
         raise PaddyError(f"editor not found: {editor!r} (set $VISUAL or $EDITOR)") from None
     if status != 0:
@@ -142,7 +156,7 @@ def run_editor(path: str) -> None:
 def read_input(path: str | None) -> bytes:
     if path in (None, "-"):
         if sys.stdin.isatty():
-            warn("reading from stdin; press Ctrl-D on an empty line when done")
+            warn(f"reading from stdin; press {osutil.EOF_KEYS} when done")
         return sys.stdin.buffer.read()
     try:
         return Path(path).read_bytes()
@@ -171,9 +185,7 @@ def output_to(path: str | None) -> Iterator[BinaryIO]:
 @dataclass
 class KeyTarget:
     path: Path
-    contact: Contact | None = None
-    kind: str | None = None
-    keyname: str | None = None
+    ref: tuple[Contact, str] | None = None  # (contact, keyname), for keys referred to by name
 
 
 def key_file(spec: str) -> Path:
@@ -190,7 +202,7 @@ def resolve_key(spec: str, kind: str) -> KeyTarget:
     if ref := parse_ref(spec):
         username, keyname = ref
         contact = Contact(username).require()
-        return KeyTarget(contact.require_key(kind, keyname), contact, kind, keyname)
+        return KeyTarget(contact.require_key(kind, keyname), (contact, keyname))
 
     path = key_file(spec)
     if armor.is_armored_file(path):
@@ -199,15 +211,81 @@ def resolve_key(spec: str, kind: str) -> KeyTarget:
     return KeyTarget(path)
 
 
-def record_usage(key: KeyTarget, result: core.CoreResult) -> None:
-    if key.contact is None or key.kind is None or key.keyname is None:
+@contextlib.contextmanager
+def key_source(spec: str) -> Iterator[BinaryIO]:
+    """What `keys import` reads a key from: a file, a pipe, or standard input (`-`).
+
+    Character devices are refused, except a terminal to paste an armored key into: they never
+    end, so the copy would only stop at the largest possible key.
+    """
+    if spec == "-":
+        opened: contextlib.AbstractContextManager[BinaryIO] = contextlib.nullcontext(sys.stdin.buffer)
+    elif os.path.isdir(spec):
+        raise PaddyError(f"{spec} is a directory")
+    else:
+        try:
+            opened = open(spec, "rb")  # a named pipe waits here for a writer
+        except FileNotFoundError:
+            raise PaddyError(f"no such file: {spec}") from None
+        except OSError as error:
+            raise PaddyError(f"cannot read {spec}: {error.strerror}") from None
+
+    with opened as source:
+        if stat.S_ISCHR(os.fstat(source.fileno()).st_mode) and not source.isatty():
+            name = "standard input" if spec == "-" else spec
+            raise PaddyError(
+                f"{name} is a character device, which never ends; to make a key from a device, "
+                "use `paddy generate --source`"
+            )
+        yield source
+
+
+class SizeLimit:
+    """Passes writes on to `file`, failing once more than `limit` bytes have been written."""
+
+    def __init__(self, file: BinaryIO, limit: int, error: str) -> None:
+        self.file = file
+        self.limit = limit
+        self.error = error
+        self.written = 0
+
+    def write(self, data: bytes) -> int:
+        self.written += len(data)
+        if self.written > self.limit:
+            raise PaddyError(self.error)
+        return self.file.write(data)
+
+
+_STDIN_PATH = re.compile(r"/dev/(?:stdin|fd/0)|/proc/(?:self|thread-self)/fd/0")
+
+
+def names_stdin(path: str) -> bool:
+    """Whether `path` stands for the standard input of whoever opens it (/dev/stdin, say), directly
+    or through symbolic links.
+
+    Told from the name: macOS's stat describes /dev/fd/0 rather than what it stands for, and opening
+    a named pipe to find out would break the pipe of the program that writes to it.
+    """
+    current = os.path.abspath(path)
+    for _ in range(40):
+        if _STDIN_PATH.fullmatch(current):
+            return True
+        try:
+            target = os.readlink(current)
+        except OSError:
+            return False
+        current = os.path.normpath(os.path.join(os.path.dirname(current), target))
+    return False
+
+
+def record_usage(key: KeyTarget, kind: str, result: core.CoreResult) -> None:
+    if key.ref is None:
         return
-    usage = result.usage()
-    if usage is None:
+    if (next_offset := result.next_offset()) is None:
         warn("could not tell how much of the key was used, so its usage was not recorded")
         return
-    offset, cells = usage
-    key.contact.record_usage(key.kind, key.keyname, offset + cells)
+    contact, keyname = key.ref
+    contact.record_usage(kind, keyname, next_offset)
 
 
 def selected_kinds(args: argparse.Namespace) -> tuple[str, ...]:
@@ -297,6 +375,7 @@ def cmd_contacts_edit(args: argparse.Namespace) -> int:
     if updated == card:
         print("card unchanged")
     else:
+        interrupts.hold("saving the card: finishing first")
         contact.save_card(updated)
         print(f"updated {contact.username}'s card")
     return 0
@@ -304,7 +383,8 @@ def cmd_contacts_edit(args: argparse.Namespace) -> int:
 
 def cmd_contacts_add(args: argparse.Namespace) -> int:
     if args.username is not None:
-        contact = Contact(args.username).require_absent()
+        contact = Contact(args.username)
+        interrupts.hold("adding the contact: finishing first")
         contact.create({})
         print(f"added contact {contact.username}")
         return 0
@@ -328,6 +408,7 @@ def cmd_contacts_add(args: argparse.Namespace) -> int:
         elif value := ask(f"{name}: "):
             card[name] = value
 
+    interrupts.hold("adding the contact: finishing first")
     Contact(username).create(card)
     print(f"added contact {username}")
     return 0
@@ -341,18 +422,18 @@ def cmd_contacts_delete(args: argparse.Namespace) -> int:
         print("cancelled")
         return 1
 
-    for kind in KINDS:
-        for keyname in contact.keys(kind):
-            wipe(contact.key_path(kind, keyname))
-    shutil.rmtree(contact.path)
+    interrupts.hold(f"deleting {contact.username}: finishing first, so that no key is left half erased")
+    contact.delete()
     print(f"deleted contact {contact.username}")
     return 0
 
 
 def cmd_contacts_copy(args: argparse.Namespace) -> int:
     source = Contact(args.source).require()
-    target = Contact(args.target).require_absent()
-    target.create(source.load_card())
+    target = Contact(args.target)
+    card = source.load_card()
+    interrupts.hold("copying the contact: finishing first")
+    target.create(card)
     print(f"copied {source.username}'s card to {target.username}")
     if any(source.key_counts()):
         print("keys were not copied: a pad must never exist in more than one place on the sending side")
@@ -362,6 +443,7 @@ def cmd_contacts_copy(args: argparse.Namespace) -> int:
 def cmd_contacts_rename(args: argparse.Namespace) -> int:
     source = Contact(args.old).require()
     target = Contact(args.new).require_absent()
+    interrupts.hold("renaming the contact: finishing first")
     os.rename(source.path, target.path)
     print(f"renamed contact {source.username} to {target.username}")
     return 0
@@ -402,24 +484,35 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
     kind = "send" if args.sending else "recv"
     label = KIND_LABELS[kind]
-    destination = contact.require_no_key(kind, args.keyname)
+    destination = contact.new_key_path(kind, args.keyname)
+    name = "standard input" if args.path == "-" else args.path
 
-    source = Path(args.path)
-    if not source.is_file():
-        raise PaddyError(f"no such file: {source}")
-    armored = armor.is_armored_file(source)
+    with key_source(args.path) as source:
+        if args.path == "-" and source.isatty():
+            warn(f"paste the armored key, then press {osutil.EOF_KEYS}")
+        regular = stat.S_ISREG(os.fstat(source.fileno()).st_mode)
+        # The start of the key says whether it is armored. It is read only once, as a pipe can't
+        # be read again.
+        head = source.read(armor.SNIFF_SIZE)
+        armored = armor.contains_armor(head)
 
-    destination.parent.mkdir(mode=0o700, exist_ok=True)
-    with open(source, "rb") as key, atomic_file(destination, discard=wipe) as output:
-        if armored:
-            checksummed = armor.decode(key, output, armor.KEY)
-        else:
-            shutil.copyfileobj(key, output, 1 << 20)
-        size = output.tell()
-        if size < CELL_SIZE:
-            raise PaddyError(f"{source} is too small to be a key ({size} bytes; keys are at least 1 KiB)")
-
-    contact.forget_usage(kind, args.keyname)
+        with atomic_file(destination, discard=wipe) as file:
+            output = SizeLimit(
+                file,
+                MAX_KEY_SIZE,
+                f"{name} is larger than a key can be ({format_size(MAX_KEY_SIZE)}, the most the core can use)",
+            )
+            if armored:
+                # Finish the line that the start ends in, so that no line is split in two.
+                lines = itertools.chain((head + source.readline()).splitlines(keepends=True), source)
+                checksummed = armor.decode(lines, output, armor.KEY)
+            else:
+                output.write(head)
+                shutil.copyfileobj(source, output, 1 << 20)
+            size = output.written
+            if size < CELL_SIZE:
+                raise PaddyError(f"{name} is too small to be a key ({size} bytes; keys are at least 1 KiB)")
+            interrupts.hold("importing the key: finishing first")
 
     details = ""
     if armored:
@@ -427,7 +520,8 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
     print(f"imported {format_size(size)} {label} key {contact.username}:{args.keyname}{details}")
     if size % CELL_SIZE:
         warn(f"the last {size % CELL_SIZE} bytes don't fill a 1 KiB cell and will never be used")
-    print(f"once you've confirmed the import, securely delete {source} so only one copy of the key remains")
+    original = args.path if regular else "the copy you imported from"
+    print(f"once you've confirmed the import, securely delete {original} so only one copy of the key remains")
     return 0
 
 
@@ -435,7 +529,7 @@ def cmd_keys_export(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
     kind = "recv" if args.receiving else "send"
     label = KIND_LABELS[kind]
-    checksum = checksum_enabled(args, default=True)
+    checksum = checksum_enabled(args)
     key = contact.require_key(kind, args.keyname)
 
     copy_key(key, Path(args.path), armored=args.armor, checksum=checksum)
@@ -445,14 +539,13 @@ def cmd_keys_export(args: argparse.Namespace) -> int:
 
 def cmd_keys_rename(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
-    validate_name(args.new, "keyname")
     kinds = contact.require_any_key(selected_kinds(args), args.old)
     for kind in kinds:
-        contact.require_no_key(kind, args.new)
+        contact.new_key_path(kind, args.new)  # check every kind before renaming any
 
+    interrupts.hold("renaming the key: finishing first, so that its usage goes with it")
     for kind in kinds:
-        os.rename(contact.key_path(kind, args.old), contact.key_path(kind, args.new))
-        contact.rename_usage(kind, args.old, args.new)
+        contact.rename_key(kind, args.old, args.new)
         print(f"renamed {KIND_LABELS[kind]} key {contact.username}:{args.old} to {args.new}")
     return 0
 
@@ -466,9 +559,9 @@ def cmd_keys_delete(args: argparse.Namespace) -> int:
         print("cancelled")
         return 1
 
+    interrupts.hold(f"deleting {contact.username}:{args.keyname}: finishing first, so that no key is left half erased")
     for kind in kinds:
-        wipe(contact.key_path(kind, args.keyname))
-        contact.forget_usage(kind, args.keyname)
+        contact.delete_key(kind, args.keyname)
     print(f"deleted {description} {contact.username}:{args.keyname}")
     return 0
 
@@ -489,37 +582,42 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     kind = "recv" if args.receiving else "send"
     label = KIND_LABELS[kind]
-    checksum = checksum_enabled(args, default=True)
+    checksum = checksum_enabled(args)
     if args.armor and export is None:
         raise PaddyError("--armor only applies when exporting the key; give an export path")
 
     destination: Path | None = None
     if reference is not None:
-        destination = Contact(reference[0]).require().require_no_key(kind, reference[1])
+        destination = Contact(reference[0]).require().new_key_path(kind, reference[1])
     if export is not None:
         if export.exists():
             raise PaddyError(f"{export} already exists; refusing to overwrite it")
         if not export.parent.is_dir():
             raise PaddyError(f"directory does not exist: {export.parent}")
 
-    # The core XORs all of its sources together; /dev/urandom is always mixed in as a whitener.
-    sources = ["/dev/urandom"]
+    # The core XORs all of its sources together, and the operating system's generator is always
+    # mixed in as a whitener (see core.generate).
+    sources = []
     for source in args.source:
-        if not os.path.exists(source):
+        if source == "-" or names_stdin(source):
+            raise PaddyError(
+                "--source can't be standard input, which carries the operating system's generator to "
+                "the core; give a device, or a named pipe that your program writes to"
+            )
+        # Windows device paths (\\.\COM3, say) may not report that they exist.
+        device = osutil.WINDOWS and source.startswith(("\\\\.\\", "\\\\?\\"))
+        if not device and not os.path.exists(source):
             raise PaddyError(f"no such entropy source: {source}")
-        sources.append(source)
-    if not args.source and not args.rdrand:
+        # Absolute, so that the core can't take it for one of its own sources (`-` or `rdseed`).
+        sources.append(os.path.abspath(source))
+    if not args.source and not args.rdseed:
         warn(
-            "warning: /dev/urandom is the only entropy source; pads should come from a true "
-            "random source, with /dev/urandom only whitening it (see --source and --rdrand)"
+            "warning: the operating system's generator is the only entropy source; pads should come "
+            "from a true random source, with it only whitening that (see --source and --rdseed)"
         )
 
     with contextlib.ExitStack() as stack:
-        if args.rdrand:
-            sources.append(stack.enter_context(core.rdrand_source()))
-
         if destination is not None:
-            destination.parent.mkdir(mode=0o700, exist_ok=True)
             pad = destination
         elif export is not None and not args.armor:
             pad = export
@@ -527,7 +625,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             pad = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="paddy-generate-"))) / "key"
 
         try:
-            core.generate(pad, args.size, sources)
+            core.generate(pad, args.size, sources, rdseed=args.rdseed)
             os.chmod(pad, 0o600)
         except BaseException:
             if pad.exists():
@@ -537,6 +635,14 @@ def cmd_generate(args: argparse.Namespace) -> int:
         try:
             if export is not None and pad != export:
                 copy_key(pad, export, armored=args.armor, checksum=checksum)
+        except BaseException:
+            if reference is not None:
+                flags = (" --armor" if args.armor else "") + (" --receiving" if kind == "recv" else "")
+                warn(
+                    f"the key was stored as {reference[0]}:{reference[1]} but not exported; export it "
+                    f"with `paddy keys {reference[0]} export {reference[1]} PATH{flags}`"
+                )
+            raise
         finally:
             if destination is None and pad != export:
                 wipe(pad)  # temporary copy made only so it could be armored
@@ -635,14 +741,16 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     key = resolve_key(args.key, "send")
     cells = key.path.stat().st_size // CELL_SIZE
     send_offset = args.send_offset if args.send_offset is not None else cells > SEND_OFFSET_THRESHOLD_CELLS
-    checksum = checksum_enabled(args, default=False)
+    checksum = checksum_enabled(args)
     if args.output in (None, "-") and sys.stdout.isatty() and not args.armor:
         raise PaddyError("refusing to write binary ciphertext to a terminal; use --armor or --output")
 
     with output_to(args.output) as output:
         plaintext = read_input(args.input)
+        # The core erases the pad before it writes the message, and this process writes it out after.
+        interrupts.hold("encrypting: finishing first, as the pad is being spent and stopping now would lose the message")
         result = core.encrypt(key.path, plaintext, send_offset=send_offset, min_length=args.min_length)
-        record_usage(key, result)
+        record_usage(key, "send", result)
         ciphertext = result.stdout
         output.write(armor.encode_bytes(ciphertext, armor.MESSAGE, checksum=checksum) if args.armor else ciphertext)
     return 0
@@ -655,8 +763,10 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
         ciphertext = read_input(args.input)
         if armor.contains_armor(ciphertext):
             ciphertext = armor.decode_bytes(ciphertext, armor.MESSAGE)
+        # The core erases the pad before it writes the data, and this process writes it out after.
+        interrupts.hold("decrypting: finishing first, as the pad is being erased and stopping now would lose the data")
         result = core.decrypt(key.path, ciphertext, require_offset=args.require_offset)
-        record_usage(key, result)
+        record_usage(key, "recv", result)
         output.write(result.stdout)
     return 0
 
@@ -664,14 +774,15 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
 # -- argument parsing -----------------------------------------------------------------
 
 
-def add_armor_options(parser: argparse.ArgumentParser, what: str, checksum_default: str) -> None:
+def add_armor_options(parser: argparse.ArgumentParser, what: str, *, checksum: bool) -> None:
     parser.add_argument("-a", "--armor", action="store_true", help=f"write the {what} as ASCII-armored text")
     parser.add_argument(
         "--checksum",
         action=argparse.BooleanOptionalAction,
-        default=None,
-        help=f"include a CRC32 checksum line in armored output (default: {checksum_default})",
+        default=None,  # so checksum_enabled can tell whether it was given explicitly
+        help=f"include a CRC32 checksum line in armored output (default: {'on' if checksum else 'off'})",
     )
+    parser.set_defaults(checksum_default=checksum)
 
 
 def add_kind_filter(parser: argparse.ArgumentParser) -> None:
@@ -739,7 +850,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = actions.add_parser("import", help="import a raw or armored key (as a receiving key, by default)")
     p.add_argument("keyname")
-    p.add_argument("path")
+    p.add_argument("path", help="file or pipe to read the key from, or - for standard input")
     p.add_argument("--sending", action="store_true", help="import as a sending key")
     p.set_defaults(func=cmd_keys_import)
 
@@ -747,7 +858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("keyname")
     p.add_argument("path")
     p.add_argument("--receiving", action="store_true", help="export a receiving key")
-    add_armor_options(p, "key", "on")
+    add_armor_options(p, "key", checksum=True)
     p.set_defaults(func=cmd_keys_export)
 
     p = actions.add_parser("rename", help="rename a key (both its sending and receiving keys, by default)")
@@ -773,17 +884,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("target", nargs="?", metavar="USERNAME:KEYNAME", help="where to store the key")
     p.add_argument("export", nargs="?", metavar="EXPORT_PATH", help="file to export a copy of the key to")
-    p.add_argument("--size", type=key_size, default=key_size("8M"), help="key size, e.g. 8M or 1G (default: 8M)")
-    p.add_argument("--rdrand", action="store_true", help="mix in entropy from the CPU's RDRAND instruction")
+    p.add_argument(
+        "--size",
+        type=key_size,
+        default="8M",
+        help=f"key size, e.g. 8M or 1G, at most {MAX_KEY_MIB}M (default: %(default)s)",
+    )
+    p.add_argument(
+        "--rdseed",
+        action="store_true",
+        help="mix in entropy from the CPU's RDSEED instruction (x86 only; CPUs known to have a faulty one are refused)",
+    )
     p.add_argument(
         "--source",
         action="append",
         default=[],
         metavar="PATH",
-        help="file or device to mix in as an entropy source (repeatable); /dev/urandom is always mixed in",
+        help="device or named pipe to mix in as an entropy source (repeatable); the operating system's generator is always mixed in",
     )
     p.add_argument("--receiving", action="store_true", help="store the key as a receiving key")
-    add_armor_options(p, "exported key", "on")
+    add_armor_options(p, "exported key", checksum=True)
     p.set_defaults(func=cmd_generate)
 
     # selftest
@@ -799,9 +919,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--sample-size",
         type=sample_size,
-        default=sample_size("256K"),
+        default="256K",
         metavar="SIZE",
-        help="how much key material to test, or 'all'; some tests are quadratic, so large samples are slow (default: 256K)",
+        help="how much key material to test, or 'all'; some tests are quadratic, so large samples are slow (default: %(default)s)",
     )
     p.set_defaults(func=cmd_selftest)
 
@@ -817,7 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--min-length", type=min_length, metavar="BYTES", help="pad the message to at least this length")
     p.add_argument("-o", "--output", metavar="PATH", help="write to a file instead of stdout")
-    add_armor_options(p, "message", "off")
+    add_armor_options(p, "message", checksum=False)
     p.set_defaults(func=cmd_encrypt)
 
     # decrypt
@@ -836,9 +956,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    interrupts.install()
     args = build_parser().parse_args(argv)
     try:
-        return args.func(args) or 0
+        return args.func(args)
     except PaddyError as error:
         print(f"paddy: error: {error}", file=sys.stderr)
         return 1

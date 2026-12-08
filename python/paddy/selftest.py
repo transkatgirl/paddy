@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import signal
 import warnings
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -124,10 +125,22 @@ def run_battery(sample: bytes, progress: Callable[[int, int], None] | None = Non
                 if progress:
                     progress(done, len(battery))
         except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
+            # A test can run for a long time inside numpy, where a worker wouldn't notice Ctrl-C,
+            # and leaving the pool waits for it. So the workers are stopped instead.
+            _stop_workers(pool)
             raise
 
     return outcomes
+
+
+def _stop_workers(pool: ProcessPoolExecutor) -> None:
+    if terminate := getattr(pool, "terminate_workers", None):  # Python 3.14+
+        terminate()
+        return
+    processes = list((pool._processes or {}).values())
+    pool.shutdown(wait=False, cancel_futures=True)
+    for process in processes:
+        process.terminate()
 
 
 # -- worker processes -----------------------------------------------------------------
@@ -139,6 +152,8 @@ def _init_worker(sample: bytes) -> None:
     global _sequence
     from randeval import RandomSequence
 
+    # Ctrl-C at the terminal reaches the workers too; the parent stops them (see run_battery).
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     warnings.simplefilter("ignore")
     _sequence = RandomSequence(sample)
 
