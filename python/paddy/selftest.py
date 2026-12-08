@@ -37,9 +37,6 @@ class Outcome:
 
 @dataclass
 class Report:
-    total_cells: int
-    unused_cells: int
-    sampled_cells: int
     outcomes: list[Outcome]
 
     @property

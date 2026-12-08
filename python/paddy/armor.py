@@ -42,19 +42,12 @@ def _footer(kind: str) -> bytes:
     return f"--- END PADDY {kind} ---".encode()
 
 
-def _read_full(source: BinaryIO, size: int) -> bytes:
-    """Read exactly `size` bytes unless EOF comes first (pipes may return short reads)."""
-    parts = []
-    while size > 0 and (part := source.read(size)):
-        parts.append(part)
-        size -= len(part)
-    return b"".join(parts)
-
-
 def encode(source: BinaryIO, output: BinaryIO, kind: str, *, checksum: bool) -> None:
     output.write(_header(kind) + b"\n")
     crc = 0
-    while chunk := _read_full(source, _CHUNK_BYTES):
+    # Buffered reads only come up short at EOF, so every chunk but the last is a whole
+    # number of lines, and base64 padding can only appear at the very end.
+    while chunk := source.read(_CHUNK_BYTES):
         crc = zlib.crc32(chunk, crc)
         encoded = base64.b64encode(chunk)
         output.write(b"\n".join(encoded[i : i + 64] for i in range(0, len(encoded), 64)) + b"\n")
@@ -76,61 +69,55 @@ def decode(lines: Iterable[bytes], output: BinaryIO, kind: str) -> bool:
     """
     noun = kind.lower()
     footer = _footer(kind)
-    state = "before"
-    expected_crc: int | None = None
-    crc = 0
-    pending: list[bytes] = []
-    pending_length = 0
+    lines = iter(lines)  # the header search and the body share a single pass
 
-    def flush(final: bool) -> None:
-        nonlocal crc, pending, pending_length
-        text = b"".join(pending)
-        usable = len(text) if final else len(text) - len(text) % 4
-        if final and usable % 4:
-            raise PaddyError(f"armored {noun} is corrupted (truncated base64 data)")
+    for raw in lines:
+        if match := _HEADER_RE.fullmatch(raw.strip()):
+            found = match.group(1).decode()
+            if found != kind:
+                raise PaddyError(f"expected an armored {noun}, but found an armored {found.lower()}")
+            break
+    else:
+        raise PaddyError(f"no armored {noun} found (missing '{_header(kind).decode()}' line)")
+
+    crc = 0
+    expected_crc: int | None = None
+    pending = bytearray()
+
+    def flush(text: bytes | bytearray) -> None:
+        nonlocal crc
         try:
-            chunk = base64.b64decode(text[:usable], validate=True)
+            chunk = base64.b64decode(text, validate=True)
         except binascii.Error as error:
             raise PaddyError(f"armored {noun} is corrupted ({error})") from None
         crc = zlib.crc32(chunk, crc)
         output.write(chunk)
-        pending = [text[usable:]]
-        pending_length = len(pending[0])
 
     for raw in lines:
         line = raw.strip()
-        if state == "before":
-            if match := _HEADER_RE.fullmatch(line):
-                found = match.group(1).decode()
-                if found != kind:
-                    raise PaddyError(f"expected an armored {noun}, but found an armored {found.lower()}")
-                state = "body"
-            continue
-
         if not line:
             continue
         if line == footer:
-            state = "done"
             break
         if expected_crc is not None:
             raise PaddyError(f"armored {noun} is corrupted (data after the checksum line)")
         if match := _CHECKSUM_RE.fullmatch(line):
             expected_crc = int(match.group(1), 16)
-            continue
-        if line.startswith(b"---"):
+        elif line.startswith(b"---"):
             raise PaddyError(f"armored {noun} is corrupted (unexpected line {line[:40].decode(errors='replace')!r})")
-
-        pending.append(line)
-        pending_length += len(line)
-        if pending_length >= _DECODE_BATCH:
-            flush(final=False)
-
-    if state == "before":
-        raise PaddyError(f"no armored {noun} found (missing '{_header(kind).decode()}' line)")
-    if state == "body":
+        else:
+            pending += line
+            if len(pending) >= _DECODE_BATCH:
+                # Decode whole base64 quanta now, carrying any remainder into the next batch.
+                usable = len(pending) - len(pending) % 4
+                flush(pending[:usable])
+                del pending[:usable]
+    else:
         raise PaddyError(f"armored {noun} is truncated (missing '{footer.decode()}' line)")
 
-    flush(final=True)
+    if len(pending) % 4:
+        raise PaddyError(f"armored {noun} is corrupted (truncated base64 data)")
+    flush(pending)
     if expected_crc is not None and crc != expected_crc:
         raise PaddyError(
             f"armored {noun} is corrupted (checksum is {crc:08X}, expected {expected_crc:08X})"

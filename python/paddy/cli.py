@@ -15,6 +15,7 @@ import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from . import armor, core
 from .errors import CoreFailure, PaddyError
@@ -25,6 +26,7 @@ from .store import (
     SEND_OFFSET_THRESHOLD_CELLS,
     STANDARD_FIELDS,
     Contact,
+    atomic_file,
     copy_key,
     format_size,
     is_valid_name,
@@ -117,14 +119,14 @@ def checksum_enabled(args: argparse.Namespace, *, default: bool) -> bool:
     return args.checksum
 
 
-def print_table(rows: list[tuple[str, ...]], *, right_aligned: tuple[int, ...] = ()) -> None:
+def print_table(rows: list[tuple[str, ...]], *, right_aligned: tuple[int, ...] = (), indent: str = "") -> None:
     widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
     for row in rows:
         cells = [
             cell.rjust(width) if column in right_aligned else cell.ljust(width)
             for column, (cell, width) in enumerate(zip(row, widths))
         ]
-        print("  ".join(cells).rstrip())
+        print(indent + "  ".join(cells).rstrip())
 
 
 def run_editor(path: str) -> None:
@@ -148,61 +150,22 @@ def read_input(path: str | None) -> bytes:
         raise PaddyError(f"cannot read {path}: {error.strerror}") from None
 
 
-class Output:
+@contextlib.contextmanager
+def output_to(path: str | None) -> Iterator[BinaryIO]:
     """Where a result goes: stdout, or a file that is only replaced once the result is ready.
 
     File destinations are checked before any work is done, because encrypting or decrypting
     spends pad material for good: failing to save the result afterwards would lose it.
     """
-
-    def __init__(self, path: str | None) -> None:
-        self.path = None if path in (None, "-") else Path(path)
-        self._fd: int | None = None
-        self._tmp: str | None = None
-        if self.path is not None:
-            if self.path.is_dir():
-                raise PaddyError(f"{self.path} is a directory")
-            try:
-                self._fd, self._tmp = tempfile.mkstemp(
-                    dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp"
-                )
-            except OSError as error:
-                raise PaddyError(f"cannot write to {self.path}: {error.strerror}") from None
-
-    def is_terminal(self) -> bool:
-        return self.path is None and sys.stdout.isatty()
-
-    def write(self, data: bytes) -> None:
-        if self.path is None:
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-            return
-        assert self._fd is not None and self._tmp is not None
-        fd, self._fd = self._fd, None
-        with os.fdopen(fd, "wb") as file:
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(self._tmp, self.path)
-        self._tmp = None
-
-    def discard(self) -> None:
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
-        if self._tmp is not None:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(self._tmp)
-            self._tmp = None
-
-
-@contextlib.contextmanager
-def output_to(path: str | None) -> Iterator[Output]:
-    output = Output(path)
-    try:
-        yield output
-    finally:
-        output.discard()
+    if path is None or path == "-":
+        yield sys.stdout.buffer
+        sys.stdout.buffer.flush()
+        return
+    destination = Path(path)
+    if destination.is_dir():
+        raise PaddyError(f"{destination} is a directory")
+    with atomic_file(destination) as file:
+        yield file
 
 
 @dataclass
@@ -213,21 +176,23 @@ class KeyTarget:
     keyname: str | None = None
 
 
+def key_file(spec: str) -> Path:
+    """A key given by file path, rather than as a username:keyname reference."""
+    path = Path(spec)
+    if not path.is_file():
+        hint = " (key references look like username:keyname, in lowercase alphanumerics)" if ":" in spec else ""
+        raise PaddyError(f"no such key file: {spec}{hint}")
+    return path
+
+
 def resolve_key(spec: str, kind: str) -> KeyTarget:
     """Resolve a username:keyname reference or a raw key file path."""
     if ref := parse_ref(spec):
         username, keyname = ref
         contact = Contact(username).require()
-        if not contact.has_key(kind, keyname):
-            other = "recv" if kind == "send" else "send"
-            hint = f" (it has a {KIND_LABELS[other]} key with that name)" if contact.has_key(other, keyname) else ""
-            raise PaddyError(f"{username} has no {KIND_LABELS[kind]} key named {keyname}{hint}")
-        return KeyTarget(contact.key_path(kind, keyname), contact, kind, keyname)
+        return KeyTarget(contact.require_key(kind, keyname), contact, kind, keyname)
 
-    path = Path(spec)
-    if not path.is_file():
-        hint = " (key references look like username:keyname, in lowercase alphanumerics)" if ":" in spec else ""
-        raise PaddyError(f"no such key file: {spec}{hint}")
+    path = key_file(spec)
     if armor.is_armored_file(path):
         # Spent cells are erased in place, so the pad must be used in its raw form.
         raise PaddyError(f"{spec} is an armored key; import it with `paddy keys USERNAME import` first")
@@ -429,10 +394,7 @@ def cmd_keys_list(args: argparse.Namespace) -> int:
                 else:
                     usage = f"next offset {used}"
             rows.append((name, format_size(size), usage))
-        width = max(len(name) for name, _, _ in rows)
-        size_width = max(len(size) for _, size, _ in rows)
-        for name, size, usage in rows:
-            print(f"  {name:<{width}}  {size:>{size_width}}  {usage}".rstrip())
+        print_table(rows, right_aligned=(1,), indent="  ")
     return 0
 
 
@@ -440,9 +402,7 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
     kind = "send" if args.sending else "recv"
     label = KIND_LABELS[kind]
-    destination = contact.key_path(kind, args.keyname)
-    if destination.exists():
-        raise PaddyError(f"{contact.username} already has a {label} key named {args.keyname}")
+    destination = contact.require_no_key(kind, args.keyname)
 
     source = Path(args.path)
     if not source.is_file():
@@ -450,24 +410,14 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
     armored = armor.is_armored_file(source)
 
     destination.parent.mkdir(mode=0o700, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=destination.parent, prefix=f".{args.keyname}.", suffix=".import")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as output, open(source, "rb") as key:
-            if armored:
-                checksummed = armor.decode(key, output, armor.KEY)
-            else:
-                shutil.copyfileobj(key, output, 1 << 20)
-            output.flush()
-            os.fsync(output.fileno())
-        size = tmp.stat().st_size
+    with open(source, "rb") as key, atomic_file(destination, discard=wipe) as output:
+        if armored:
+            checksummed = armor.decode(key, output, armor.KEY)
+        else:
+            shutil.copyfileobj(key, output, 1 << 20)
+        size = output.tell()
         if size < CELL_SIZE:
             raise PaddyError(f"{source} is too small to be a key ({size} bytes; keys are at least 1 KiB)")
-        os.replace(tmp, destination)
-    except BaseException:
-        if tmp.exists():
-            wipe(tmp)
-        raise
 
     contact.forget_usage(kind, args.keyname)
 
@@ -486,10 +436,9 @@ def cmd_keys_export(args: argparse.Namespace) -> int:
     kind = "recv" if args.receiving else "send"
     label = KIND_LABELS[kind]
     checksum = checksum_enabled(args, default=True)
-    if not contact.has_key(kind, args.keyname):
-        raise PaddyError(f"{contact.username} has no {label} key named {args.keyname}")
+    key = contact.require_key(kind, args.keyname)
 
-    copy_key(contact.key_path(kind, args.keyname), Path(args.path), armored=args.armor, checksum=checksum)
+    copy_key(key, Path(args.path), armored=args.armor, checksum=checksum)
     print(f"exported {label} key {contact.username}:{args.keyname} to {args.path}")
     return 0
 
@@ -497,12 +446,9 @@ def cmd_keys_export(args: argparse.Namespace) -> int:
 def cmd_keys_rename(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
     validate_name(args.new, "keyname")
-    kinds = [kind for kind in selected_kinds(args) if contact.has_key(kind, args.old)]
-    if not kinds:
-        raise PaddyError(f"{contact.username} has no {' or '.join(KIND_LABELS[k] for k in selected_kinds(args))} key named {args.old}")
+    kinds = contact.require_any_key(selected_kinds(args), args.old)
     for kind in kinds:
-        if contact.key_path(kind, args.new).exists():
-            raise PaddyError(f"{contact.username} already has a {KIND_LABELS[kind]} key named {args.new}")
+        contact.require_no_key(kind, args.new)
 
     for kind in kinds:
         os.rename(contact.key_path(kind, args.old), contact.key_path(kind, args.new))
@@ -513,9 +459,7 @@ def cmd_keys_rename(args: argparse.Namespace) -> int:
 
 def cmd_keys_delete(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
-    kinds = [kind for kind in selected_kinds(args) if contact.has_key(kind, args.keyname)]
-    if not kinds:
-        raise PaddyError(f"{contact.username} has no {' or '.join(KIND_LABELS[k] for k in selected_kinds(args))} key named {args.keyname}")
+    kinds = contact.require_any_key(selected_kinds(args), args.keyname)
 
     description = f"{' and '.join(KIND_LABELS[kind] for kind in kinds)} key{'s' if len(kinds) > 1 else ''}"
     if not confirm(f"delete {description} {contact.username}:{args.keyname}? this cannot be undone", assume_yes=args.yes):
@@ -551,10 +495,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     destination: Path | None = None
     if reference is not None:
-        contact = Contact(reference[0]).require()
-        destination = contact.key_path(kind, reference[1])
-        if destination.exists():
-            raise PaddyError(f"{contact.username} already has a {label} key named {reference[1]}")
+        destination = Contact(reference[0]).require().require_no_key(kind, reference[1])
     if export is not None:
         if export.exists():
             raise PaddyError(f"{export} already exists; refusing to overwrite it")
@@ -586,9 +527,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             pad = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="paddy-generate-"))) / "key"
 
         try:
-            result = core.generate(pad, args.size, sources)
-            if result.returncode != 0:
-                raise CoreFailure(result.returncode)
+            core.generate(pad, args.size, sources)
             os.chmod(pad, 0o600)
         except BaseException:
             if pad.exists():
@@ -618,19 +557,12 @@ def cmd_generate(args: argparse.Namespace) -> int:
 def selftest_targets(spec: str) -> list[tuple[str, Path | bytes]]:
     if ref := parse_ref(spec):
         contact = Contact(ref[0]).require()
-        targets: list[tuple[str, Path | bytes]] = [
+        return [
             (f"{spec} ({KIND_LABELS[kind]} key)", contact.key_path(kind, ref[1]))
-            for kind in KINDS
-            if contact.has_key(kind, ref[1])
+            for kind in contact.require_any_key(KINDS, ref[1])
         ]
-        if not targets:
-            raise PaddyError(f"{ref[0]} has no key named {ref[1]}")
-        return targets
 
-    path = Path(spec)
-    if not path.is_file():
-        hint = " (key references look like username:keyname, in lowercase alphanumerics)" if ":" in spec else ""
-        raise PaddyError(f"no such key file: {spec}{hint}")
+    path = key_file(spec)
     if armor.is_armored_file(path):
         with open(path, "rb") as file:
             return [(spec, armor.decode_bytes(file.read(), armor.KEY))]
@@ -671,7 +603,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
                 end = "\r\033[K" if done == count else ""
                 print(f"\r  running tests: {done}/{count}", end=end, file=sys.stderr, flush=True)
 
-        report = selftest.Report(total, unused, sampled, selftest.run_battery(sample, progress))
+        report = selftest.Report(selftest.run_battery(sample, progress))
 
         print()
         width = max(len(outcome.name) for outcome in report.outcomes)
@@ -704,14 +636,12 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     cells = key.path.stat().st_size // CELL_SIZE
     send_offset = args.send_offset if args.send_offset is not None else cells > SEND_OFFSET_THRESHOLD_CELLS
     checksum = checksum_enabled(args, default=False)
+    if args.output in (None, "-") and sys.stdout.isatty() and not args.armor:
+        raise PaddyError("refusing to write binary ciphertext to a terminal; use --armor or --output")
 
     with output_to(args.output) as output:
-        if output.is_terminal() and not args.armor:
-            raise PaddyError("refusing to write binary ciphertext to a terminal; use --armor or --output")
         plaintext = read_input(args.input)
         result = core.encrypt(key.path, plaintext, send_offset=send_offset, min_length=args.min_length)
-        if result.returncode != 0:
-            raise CoreFailure(result.returncode)
         record_usage(key, result)
         ciphertext = result.stdout
         output.write(armor.encode_bytes(ciphertext, armor.MESSAGE, checksum=checksum) if args.armor else ciphertext)
@@ -726,8 +656,6 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
         if armor.contains_armor(ciphertext):
             ciphertext = armor.decode_bytes(ciphertext, armor.MESSAGE)
         result = core.decrypt(key.path, ciphertext, require_offset=args.require_offset)
-        if result.returncode != 0:
-            raise CoreFailure(result.returncode)
         record_usage(key, result)
         output.write(result.stdout)
     return 0

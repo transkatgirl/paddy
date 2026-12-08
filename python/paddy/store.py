@@ -11,13 +11,14 @@ Layout (rooted at ~/paddy, or $PADDY_HOME if set):
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import json
 import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
@@ -87,18 +88,27 @@ def parse_card(data: object) -> dict[str, str]:
     return ordered
 
 
-def write_atomic(path: Path, data: bytes) -> None:
-    """Replace `path` with `data` so that readers never observe a partial write."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+@contextlib.contextmanager
+def atomic_file(path: Path, *, discard: Callable[[Path], None] = os.unlink) -> Iterator[BinaryIO]:
+    """Write a new file that only replaces `path` once complete, so readers never see a partial write.
+
+    The temporary file is created on entry, so an unwritable destination fails before any work
+    is done. If the write fails, the temporary file is removed with `discard` (use `wipe` for
+    key material).
+    """
+    try:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    except OSError as error:
+        raise PaddyError(f"cannot write to {path}: {error.strerror}") from None
     try:
         with os.fdopen(fd, "wb") as file:
-            file.write(data)
+            yield file
             file.flush()
             os.fsync(file.fileno())
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+            discard(Path(tmp))
         raise
 
 
@@ -213,7 +223,8 @@ class Contact:
 
     def save_card(self, card: dict[str, str]) -> None:
         text = json.dumps(parse_card(card), indent=2, ensure_ascii=False) + "\n"
-        write_atomic(self.card_path, text.encode("utf-8"))
+        with atomic_file(self.card_path) as file:
+            file.write(text.encode("utf-8"))
 
     # -- keys ---------------------------------------------------------------------------
 
@@ -222,6 +233,30 @@ class Contact:
 
     def has_key(self, kind: str, keyname: str) -> bool:
         return self.key_path(kind, keyname).is_file()
+
+    def require_key(self, kind: str, keyname: str) -> Path:
+        """The path of an existing key."""
+        path = self.key_path(kind, keyname)
+        if not path.is_file():
+            other = "recv" if kind == "send" else "send"
+            hint = f" (it has a {KIND_LABELS[other]} key with that name)" if self.has_key(other, keyname) else ""
+            raise PaddyError(f"{self.username} has no {KIND_LABELS[kind]} key named {keyname}{hint}")
+        return path
+
+    def require_no_key(self, kind: str, keyname: str) -> Path:
+        """The path for a new key, which must not already exist."""
+        path = self.key_path(kind, keyname)
+        if path.exists():
+            raise PaddyError(f"{self.username} already has a {KIND_LABELS[kind]} key named {keyname}")
+        return path
+
+    def require_any_key(self, kinds: tuple[str, ...], keyname: str) -> list[str]:
+        """Which of `kinds` have a key named `keyname`; at least one must."""
+        found = [kind for kind in kinds if self.has_key(kind, keyname)]
+        if not found:
+            labels = " or ".join(KIND_LABELS[kind] for kind in kinds)
+            raise PaddyError(f"{self.username} has no {labels} key named {keyname}")
+        return found
 
     def keys(self, kind: str) -> list[str]:
         directory = self.path / kind
@@ -256,14 +291,20 @@ class Contact:
 
     @contextlib.contextmanager
     def _edit_offsets(self) -> Iterator[dict[str, dict[str, int]]]:
-        """Read-modify-write offsets.json while holding a lock on the contact directory."""
+        """Read-modify-write offsets.json while holding a lock on the contact directory.
+
+        The file is only rewritten if the offsets changed.
+        """
         fd = os.open(self.path, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             offsets = self.load_offsets()
+            original = copy.deepcopy(offsets)
             yield offsets
-            text = json.dumps(offsets, indent=2, sort_keys=True) + "\n"
-            write_atomic(self.offsets_path, text.encode("utf-8"))
+            if offsets != original:
+                text = json.dumps(offsets, indent=2, sort_keys=True) + "\n"
+                with atomic_file(self.offsets_path) as file:
+                    file.write(text.encode("utf-8"))
         finally:
             os.close(fd)
 
@@ -273,13 +314,10 @@ class Contact:
             offsets[kind][keyname] = max(offsets[kind].get(keyname, 0), next_offset)
 
     def forget_usage(self, kind: str, keyname: str) -> None:
-        if self.load_offsets()[kind].get(keyname) is None:
-            return
         with self._edit_offsets() as offsets:
             offsets[kind].pop(keyname, None)
 
     def rename_usage(self, kind: str, old: str, new: str) -> None:
-        if self.load_offsets()[kind].get(old) is None:
-            return
         with self._edit_offsets() as offsets:
-            offsets[kind][new] = offsets[kind].pop(old)
+            if old in offsets[kind]:
+                offsets[kind][new] = offsets[kind].pop(old)

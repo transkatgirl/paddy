@@ -15,12 +15,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import PaddyError
+from .errors import CoreFailure, PaddyError
 
 
 @dataclass
 class CoreResult:
-    returncode: int
     stdout: bytes
     stderr: str
 
@@ -59,7 +58,10 @@ def find_core() -> str:
 
 
 def run(args: list[str], stdin: bytes | None = None) -> CoreResult:
-    """Run the core, relaying its stderr live while also capturing it for parsing."""
+    """Run the core, relaying its stderr live while also capturing it for parsing.
+
+    Raises CoreFailure if the core fails.
+    """
     process = subprocess.Popen(
         [find_core(), *args],
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
@@ -76,32 +78,29 @@ def run(args: list[str], stdin: bytes | None = None) -> CoreResult:
             sys.stderr.write(line)
             sys.stderr.flush()
 
-    def feed_stdin() -> None:
-        assert process.stdin is not None
-        # The core exits without reading stdin if it can't open the pad.
-        with contextlib.suppress(BrokenPipeError):
-            process.stdin.write(stdin or b"")
-        with contextlib.suppress(BrokenPipeError):
-            process.stdin.close()
-
-    threads = [threading.Thread(target=relay_stderr, daemon=True)]
-    if stdin is not None:
-        threads.append(threading.Thread(target=feed_stdin, daemon=True))
-
+    relay = threading.Thread(target=relay_stderr, daemon=True)
     try:
-        for thread in threads:
-            thread.start()
+        relay.start()
+        if stdin is not None:
+            assert process.stdin is not None
+            # The core reads all of its input before writing any output, so feeding it from
+            # this thread can't deadlock. It exits without reading stdin if it can't open the pad.
+            with contextlib.suppress(BrokenPipeError):
+                process.stdin.write(stdin)
+            with contextlib.suppress(BrokenPipeError):
+                process.stdin.close()
         assert process.stdout is not None
         stdout = process.stdout.read()
-        for thread in threads:
-            thread.join()
+        relay.join()
         returncode = process.wait()
     except BaseException:
         process.kill()
         process.wait()
         raise
 
-    return CoreResult(returncode, stdout, "".join(stderr_lines))
+    if returncode != 0:
+        raise CoreFailure(returncode)
+    return CoreResult(stdout, "".join(stderr_lines))
 
 
 def encrypt(pad: Path, plaintext: bytes, *, send_offset: bool, min_length: int | None) -> CoreResult:
