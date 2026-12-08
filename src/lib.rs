@@ -121,7 +121,11 @@ where
             .all(|chunk| array_ref![chunk, 0, KEY_SIZE] != &[0; KEY_SIZE])
             .then_some(pad)
     }
-    pub fn encrypt(&mut self, data: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    pub fn encrypt(
+        &mut self,
+        data: &[u8],
+        min_length: Option<u32>,
+    ) -> Result<(u32, Vec<u8>), String> {
         let length = u32::try_from(data.len())
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
         let padme = |length: usize| {
@@ -131,8 +135,9 @@ where
             (length + mask) & !mask
         };
         let padded_length = padme(4 + length as usize + TAG_SIZE)
+            .max(min_length.unwrap_or_default() as usize)
+            .max(48)
             .next_multiple_of(TAG_SIZE)
-            .max(256)
             - TAG_SIZE;
         let cells = u32::try_from((padded_length).div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;

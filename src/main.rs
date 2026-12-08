@@ -17,7 +17,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     num::NonZeroU32,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     thread,
 };
@@ -39,8 +39,8 @@ fn generate(
         let mut items = Vec::with_capacity(sources.len());
         let mut paths = HashSet::with_capacity(sources.len());
 
-        for source in sources {
-            if paths.insert(source.clone()) {
+        for source in sources.map(PathBuf::from) {
+            if paths.insert(source.canonicalize()?) {
                 items.push(([0u8; BLOCK_SIZE], File::open(source)?));
             }
         }
@@ -101,7 +101,7 @@ fn generate(
 }
 
 const USAGE: &str = "usage:
-    paddy encrypt <pad file> (send offset?)
+    paddy encrypt <pad file> (send offset?) (minimum length)
     paddy decrypt <pad file> (require offset?)
     paddy generate <pad file> <megabytes> <sources ...>";
 
@@ -158,6 +158,22 @@ fn main() -> ExitCode {
         }
     };
 
+    let min_length = if encrypt {
+        match args
+            .next()
+            .map(|a| a.into_string().ok().and_then(|a| a.parse::<u32>().ok()))
+        {
+            Some(Some(a)) => Some(a),
+            None => None,
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
     if args.len() > 0 {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -178,7 +194,7 @@ fn main() -> ExitCode {
     }
 
     let output = match encrypt {
-        true => pad.encrypt(&input).map(|(offset, output)| {
+        true => pad.encrypt(&input, min_length).map(|(offset, output)| {
             if offset_mode {
                 encode_offset_message(output, offset)
             } else {
