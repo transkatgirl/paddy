@@ -236,7 +236,18 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            pad.decrypt(data, offset)
+            match pad.decrypt(&data, offset) {
+                Ok(output) => Ok(output),
+                Err(error)
+                    if offset.is_some()
+                        && !offset_mode
+                        && error != "input length is invalid"
+                        && error != "input is too large" =>
+                {
+                    pad.decrypt(data, None)
+                }
+                Err(error) => Err(error),
+            }
         }
     };
 
