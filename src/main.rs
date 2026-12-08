@@ -86,7 +86,7 @@ fn generate(
 
 const USAGE: &str = "usage:
     paddy encrypt <pad file>
-    paddy decrypt <pad file>
+    paddy decrypt <pad file> (offset)
     paddy generate <pad file> <megabytes> <sources ...>";
 
 fn main() -> ExitCode {
@@ -150,16 +150,22 @@ fn main() -> ExitCode {
     }
 
     let output = match encrypt {
-        true => pad.encrypt(&input).map(|r| r.0),
-        false => pad.decrypt(&input, None),
+        true => pad.encrypt(&input),
+        false => pad.decrypt(
+            &input,
+            args.next()
+                .and_then(|a| a.into_string().ok())
+                .and_then(|a| a.parse::<u32>().ok()),
+        ),
     };
 
     match output {
-        Ok(output) => {
+        Ok((offset, output)) => {
             if let Err(error) = pad.sync() {
                 eprintln!("error syncing pad: {error}");
                 return ExitCode::FAILURE;
             };
+            eprintln!("offset: {offset}\n");
 
             let mut stdout = io::stdout().lock();
 

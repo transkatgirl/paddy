@@ -121,7 +121,7 @@ where
             .all(|chunk| array_ref![chunk, 0, KEY_SIZE] != &[0; KEY_SIZE])
             .then_some(pad)
     }
-    pub fn encrypt(&mut self, data: &[u8]) -> Result<(Vec<u8>, u32), String> {
+    pub fn encrypt(&mut self, data: &[u8]) -> Result<(u32, Vec<u8>), String> {
         let length = u32::try_from(data.len())
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
         let padme = |length: usize| {
@@ -147,9 +147,9 @@ where
             *cell = [0; CELL_SIZE];
         }
 
-        Ok((encrypted, position))
+        Ok((position, encrypted))
     }
-    pub fn decrypt(&mut self, data: &[u8], offset: Option<u32>) -> Result<Vec<u8>, String> {
+    pub fn decrypt(&mut self, data: &[u8], offset: Option<u32>) -> Result<(u32, Vec<u8>), String> {
         let body = data
             .len()
             .checked_sub(TAG_SIZE)
@@ -166,7 +166,7 @@ where
                     *cell = [0; CELL_SIZE];
                 }
 
-                return Ok(decrypted);
+                return Ok((position, decrypted));
             }
         } else {
             let mut offset = 0;
@@ -177,7 +177,7 @@ where
                         *cell = [0; CELL_SIZE];
                     }
 
-                    return Ok(decrypted);
+                    return Ok((position, decrypted));
                 }
 
                 let Some(next) = position.checked_add(1) else {
