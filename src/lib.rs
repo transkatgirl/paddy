@@ -251,3 +251,25 @@ fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8
 
     Some(output)
 }
+
+pub const OFFSET_MESSAGE_FOOTER: &[u8; 8] = b"PADDYMSG";
+
+pub fn encode_offset_message(mut data: Vec<u8>, offset: u32) -> Vec<u8> {
+    data.extend(offset.to_le_bytes());
+    data.extend(OFFSET_MESSAGE_FOOTER);
+    data
+}
+
+pub fn decode_offset_message(mut data: Vec<u8>) -> (Vec<u8>, Option<u32>) {
+    if let Some(footer_offset) = data.len().checked_sub(OFFSET_MESSAGE_FOOTER.len() + 4)
+        && data.ends_with(OFFSET_MESSAGE_FOOTER)
+    {
+        let offset = u32::from_le_bytes(*array_ref![&data[footer_offset..], 0, 4]);
+
+        data.truncate(footer_offset);
+
+        (data, Some(offset))
+    } else {
+        (data, None)
+    }
+}

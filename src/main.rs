@@ -11,7 +11,7 @@ use std::{
 
 use fs4::{FileExt, TryLockError};
 
-use paddy::{CELL_SIZE, Pad};
+use paddy::{CELL_SIZE, Pad, decode_offset_message, encode_offset_message};
 
 fn generate(
     path: impl AsRef<Path>,
@@ -85,8 +85,8 @@ fn generate(
 }
 
 const USAGE: &str = "usage:
-    paddy encrypt <pad file>
-    paddy decrypt <pad file> (offset)
+    paddy encrypt <pad file> (send offset?)
+    paddy decrypt <pad file>
     paddy generate <pad file> <megabytes> <sources ...>";
 
 fn main() -> ExitCode {
@@ -130,6 +130,22 @@ fn main() -> ExitCode {
         }
     };
 
+    let send_offset = if encrypt {
+        match args
+            .next()
+            .map(|a| a.into_string().ok().and_then(|a| a.parse::<bool>().ok()))
+        {
+            Some(Some(a)) => a,
+            None => false,
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        false
+    };
+
     if args.len() > 0 {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -150,22 +166,26 @@ fn main() -> ExitCode {
     }
 
     let output = match encrypt {
-        true => pad.encrypt(&input),
-        false => pad.decrypt(
-            &input,
-            args.next()
-                .and_then(|a| a.into_string().ok())
-                .and_then(|a| a.parse::<u32>().ok()),
-        ),
+        true => pad.encrypt(&input).map(|(offset, output)| {
+            if send_offset {
+                encode_offset_message(output, offset)
+            } else {
+                output
+            }
+        }),
+        false => {
+            let (data, offset) = decode_offset_message(input);
+
+            pad.decrypt(&data, offset).map(|(_, output)| output)
+        }
     };
 
     match output {
-        Ok((offset, output)) => {
+        Ok(output) => {
             if let Err(error) = pad.sync() {
                 eprintln!("error syncing pad: {error}");
                 return ExitCode::FAILURE;
             };
-            eprintln!("offset: {offset}\n");
 
             let mut stdout = io::stdout().lock();
 
