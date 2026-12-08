@@ -29,7 +29,7 @@ use paddy::{CELL_SIZE, Pad, decode_offset_message, encode_offset_message};
 fn generate(
     path: impl AsRef<Path>,
     sources: impl ExactSizeIterator<Item = OsString>,
-    kilocells: u32,
+    megabytes: u32,
 ) -> io::Result<()> {
     const BLOCK_SIZE: usize = CELL_SIZE * 64;
 
@@ -76,9 +76,9 @@ fn generate(
         });
     }
 
-    for i in 0..(kilocells.saturating_mul(16)) {
+    for i in 0..(megabytes.saturating_mul(16)) {
         if i % 16 == 0 {
-            eprintln!("generating {}/{kilocells} MB...", (i / 16) + 1);
+            eprintln!("generating {}/{megabytes} MiB...", (i / 16) + 1);
         }
 
         thread::scope(|s| {
