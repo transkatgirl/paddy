@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
+    num::NonZeroU32,
     path::Path,
     process::ExitCode,
     thread,
@@ -103,7 +104,7 @@ fn main() -> ExitCode {
             let Some(cells) = args
                 .next()
                 .and_then(|a| a.into_string().ok())
-                .and_then(|a| a.parse::<u32>().ok())
+                .and_then(|a| a.parse::<NonZeroU32>().ok())
             else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -114,7 +115,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
 
-            return if let Err(error) = generate(path, args, cells) {
+            return if let Err(error) = generate(path, args, cells.into()) {
                 eprintln!("I/O error: {error}");
                 ExitCode::FAILURE
             } else {
