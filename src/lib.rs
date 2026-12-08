@@ -118,7 +118,10 @@ where
             let mask = (1usize << (e - s)) - 1;
             (length + mask) & !mask
         };
-        let padded_length = padme(4 + length as usize + TAG_SIZE).max(512) - TAG_SIZE;
+        let padded_length = padme(4 + length as usize + TAG_SIZE)
+            .next_multiple_of(TAG_SIZE)
+            .max(256)
+            - TAG_SIZE;
         let cells = u32::try_from((padded_length).div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
 
