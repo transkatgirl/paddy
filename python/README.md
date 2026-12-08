@@ -1,0 +1,1 @@
+A wrapper around the core `paddy` binary written by Claude Opus & Claude Fable.
