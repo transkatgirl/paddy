@@ -11,6 +11,7 @@ Limitations:
 */
 
 use std::{
+    collections::HashSet,
     env,
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -36,9 +37,12 @@ fn generate(
 
     let mut sources = {
         let mut items = Vec::with_capacity(sources.len());
+        let mut paths = HashSet::with_capacity(sources.len());
 
         for source in sources {
-            items.push(([0u8; BLOCK_SIZE], File::open(source)?));
+            if paths.insert(source.clone()) {
+                items.push(([0u8; BLOCK_SIZE], File::open(source)?));
+            }
         }
 
         items
