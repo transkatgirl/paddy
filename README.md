@@ -2,6 +2,8 @@
 
 Paddy implements [information-theoretically secure](https://en.wikipedia.org/wiki/Information-theoretic_security) encryption and authentication through the use of [one-time pads](https://en.wikipedia.org/wiki/One-time_pad) + [Wegman-Carter tags](https://www.lysator.liu.se/~jc/mthesis/5_Unconditionally_secure_au.html).
 
+Paddy has not yet undergone an independent human audit.
+
 ## Usage
 
 Paddy consists of two parts:
@@ -15,3 +17,8 @@ pip install -e python/
 ```
 
 After installing, read the [wrapper's README](./python/README.md).
+
+> [!IMPORTANT]
+> This application has recently been rewritten, at the cost of backwards compatibility.
+>
+> Keys from legacy versions are backwards compatible, but any existing message and contacts will require manual migration.
