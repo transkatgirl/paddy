@@ -37,7 +37,8 @@ def find_core() -> str:
 
     The wrapper itself is installed as `paddy`, so the core can't be looked up under that
     name; instead check $PADDY_CORE, then `paddy-core` on $PATH, then the cargo build
-    output next to this package (for editable installs from the repository).
+    output next to this package (for editable installs from the repository), then
+    `cargo install`'s output in ~/.cargo/bin (or $CARGO_HOME/bin).
     """
     if configured := os.environ.get("PADDY_CORE"):
         if not (os.path.isfile(configured) and os.access(configured, os.X_OK)):
@@ -47,13 +48,19 @@ def find_core() -> str:
     if found := shutil.which("paddy-core"):
         return found
 
-    built = Path(__file__).resolve().parents[2] / "target" / "release" / "paddy"
-    if built.is_file() and os.access(built, os.X_OK):
-        return str(built)
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    candidates = [
+        Path(__file__).resolve().parents[2] / "target" / "release" / "paddy",
+        cargo_home / "bin" / "paddy",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
 
     raise PaddyError(
-        "cannot find the core paddy binary; build it with `cargo build --release`, then "
-        "either install it on your PATH as `paddy-core` or set PADDY_CORE to its path"
+        "cannot find the core paddy binary; install it with `cargo install --path .`, or build "
+        "it with `cargo build --release` and either install it on your PATH as `paddy-core` or "
+        "set PADDY_CORE to its path"
     )
 
 
