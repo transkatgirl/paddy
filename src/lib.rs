@@ -118,8 +118,8 @@ where
             let mask = (1usize << (e - s)) - 1;
             (length + mask) & !mask
         };
-        let padded_length = padme(4 + length as usize + TAG_SIZE).max(512);
-        let cells = u32::try_from((padded_length - TAG_SIZE).div_ceil(CELL_SIZE - KEY_SIZE))
+        let padded_length = padme(4 + length as usize + TAG_SIZE).max(512) - TAG_SIZE;
+        let cells = u32::try_from((padded_length).div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
 
         let (position, pad) = self.allocate(0, cells).ok_or_else(|| {
@@ -209,6 +209,10 @@ fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8
     }
 
     let mut output = Vec::with_capacity(data.len());
+
+    if data.len() < 4 {
+        return None;
+    }
 
     let mut data = data.iter().copied().zip(data_pad).map(|(d, s)| d ^ s);
 

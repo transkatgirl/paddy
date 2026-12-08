@@ -53,7 +53,7 @@ fn generate(
         });
     }
 
-    for _ in 0..(kilocells * 16) {
+    for _ in 0..(kilocells.saturating_mul(16)) {
         thread::scope(|s| {
             let handles = sources
                 .iter_mut()
