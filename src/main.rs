@@ -75,7 +75,7 @@ impl Display for Source {
 impl From<OsString> for Source {
     fn from(value: OsString) -> Self {
         match value.to_str() {
-            Some("-") => Self::Stdin,
+            Some("-") | Some("stdin") => Self::Stdin,
             Some("rdseed") => Self::RdSeed,
             Some("getrandom") => Self::GetRandom,
             _ => Self::Path(PathBuf::from(value)),
