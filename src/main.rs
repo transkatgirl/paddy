@@ -1,46 +1,171 @@
-//! Paddy: information-theoretically secure encryption and authentication.
+use std::{
+    env,
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+    thread,
+};
 
-// `fsutil` needs platform-specific APIs to keep keys private and to tell
-// files apart. Building without them would leave keys readable by anyone.
-#[cfg(not(any(unix, windows)))]
-compile_error!("paddy supports Unix and Windows only");
+use fs4::{FileExt, TryLockError};
 
-mod armor;
-mod cli;
-mod commands;
-mod entropy;
-mod fsutil;
-mod interrupt;
-mod label;
-mod pad;
-mod paper;
-mod quality;
-mod store;
-#[cfg(test)]
-mod testutil;
-mod transfer;
-mod ui;
-mod units;
+use paddy::{CELL_SIZE, Pad};
 
-use clap::Parser;
-use cli::{Cli, Command};
-use std::process::ExitCode;
+fn generate(
+    path: impl AsRef<Path>,
+    sources: impl ExactSizeIterator<Item = OsString>,
+    kilocells: u32,
+) -> io::Result<()> {
+    const BLOCK_SIZE: usize = CELL_SIZE * 1024;
+
+    let path = path.as_ref();
+
+    let mut sources = {
+        let mut items = Vec::with_capacity(sources.len());
+
+        for source in sources {
+            items.push(([0u8; BLOCK_SIZE], File::open(source)?));
+        }
+
+        items
+    };
+
+    let mut file = OpenOptions::new()
+        .read(false)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+
+    if let Err(error) = FileExt::try_lock(&file) {
+        return Err(match error {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("file is locked by another process: {}", path.display()),
+            ),
+            TryLockError::Error(e) => io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to acquire exclusive lock on {}: {e}",
+                    path.display()
+                ),
+            ),
+        });
+    }
+
+    for _ in 0..kilocells {
+        thread::scope(|s| {
+            let handles = sources
+                .iter_mut()
+                .map(|source| s.spawn(|| source.1.read_exact(&mut source.0)))
+                .collect::<Vec<_>>();
+
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+
+            Ok::<_, io::Error>(())
+        })?;
+
+        let mut block = [0u8; BLOCK_SIZE];
+
+        for (buffer, _) in sources.iter() {
+            for (p, s) in block.iter_mut().zip(buffer.iter().copied()) {
+                *p ^= s;
+            }
+        }
+
+        file.write_all(&block)?;
+    }
+
+    file.sync_data()?;
+
+    Ok(())
+}
+
+const USAGE: &str = "usage:
+    paddy encrypt <pad file>
+    paddy decrypt <pad file>
+    paddy generate <pad file> <megabytes> <sources ...>";
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Contacts(cmd) => commands::contacts::run(cmd),
-        Command::Keys { username, action } => commands::keys::run(&username, action),
-        Command::Generate(args) => commands::generate::run(args),
-        // Ctrl-C is taken over for these two, which can reach a point where
-        // stopping would lose a message.
-        Command::Encrypt(args) => interrupt::install().and_then(|()| commands::encrypt::run(args)),
-        Command::Decrypt(args) => interrupt::install().and_then(|()| commands::decrypt::run(args)),
+    let mut args = env::args_os().skip(1);
+
+    let mode = args.next().and_then(|a| a.into_string().ok());
+
+    let Some(path) = args.next() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e:#}");
+
+    let encrypt = match mode.as_deref() {
+        Some("generate") => {
+            let Some(cells) = args
+                .next()
+                .and_then(|a| a.into_string().ok())
+                .and_then(|a| a.parse::<u32>().ok())
+            else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+
+            if args.len() < 1 {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+
+            return if let Err(error) = generate(path, args, cells) {
+                eprintln!("I/O error: {error}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+        Some("encrypt") => true,
+        Some("decrypt") => false,
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut pad = match Pad::open(&path) {
+        Ok(pad) => pad,
+        Err(error) => {
+            eprintln!("error opening pad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut input = Vec::new();
+    if let Err(error) = io::stdin().read_to_end(&mut input) {
+        eprintln!("failed to read from stdin: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let output = match encrypt {
+        true => pad.encrypt(&input),
+        false => pad.decrypt(&input),
+    };
+
+    if let Err(error) = pad.sync() {
+        eprintln!("error syncing pad: {error}");
+        return ExitCode::FAILURE;
+    };
+
+    match output {
+        Ok(output) => {
+            let mut stdout = io::stdout().lock();
+
+            if let Err(error) = stdout.write_all(&output).and_then(|_| stdout.flush()) {
+                eprintln!("failed to write to stdout: {error}");
+                return ExitCode::FAILURE;
+            }
+
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", error);
             ExitCode::FAILURE
         }
     }
