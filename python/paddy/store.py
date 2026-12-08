@@ -13,13 +13,18 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import json
 import os
 import re
+import secrets
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
+
+import oschmod
+from filelock import FileLock, lock_descriptor, unlock_descriptor
 
 from . import armor, interrupts, osutil
 from .errors import PaddyError
@@ -41,6 +46,12 @@ KIND_LABELS = {"send": "sending", "recv": "receiving"}
 STANDARD_FIELDS = ("Name", "AKA", "Pronouns", "Description")
 
 _NAME_RE = re.compile(r"[a-z0-9]+")
+
+# Modes of files and directories that only their owner can access. oschmod creates them with the
+# mode already set, so they are never more open than this, even briefly; on Windows, it gives them a
+# protected DACL with the matching entries instead.
+PRIVATE_FILE = 0o600
+PRIVATE_DIR = 0o700
 
 
 def home() -> Path:
@@ -91,6 +102,33 @@ def parse_card(data: object) -> dict[str, str]:
     return ordered
 
 
+def make_private_dirs(path: Path) -> None:
+    """Create a private directory unless there is one, and any parents it lacks (which are created
+    as mkdir -p would)."""
+    if path.is_dir():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        oschmod.mkdir(path, PRIVATE_DIR)
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+
+
+def _create_temporary[T](
+    directory: Path, prefix: str, suffix: str, create: Callable[[Path], T]
+) -> tuple[T, Path]:
+    """Create a file or directory under an unused random name in `directory`, as tempfile does.
+    `create` makes it, raising FileExistsError if the name is taken."""
+    for _ in range(100):
+        path = directory / f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            return create(path), path
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "no unused temporary name", str(directory))
+
+
 def move_new_file(source: Path, destination: Path) -> None:
     """Move a file to `destination`, which is never overwritten: if anything is there, the file
     stays at `source` and PaddyError is raised."""
@@ -115,11 +153,13 @@ def atomic_file(
     replaced; PaddyError is raised instead.
     """
     try:
-        fd, tmp = osutil.create_private_temp_file(path.parent, f".{path.name}.", ".tmp")
+        file, tmp = _create_temporary(
+            path.parent, f".{path.name}.", ".tmp", lambda name: oschmod.open_new(name, "xb", PRIVATE_FILE)
+        )
     except OSError as error:
         raise PaddyError(f"cannot write to {path}: {error.strerror}") from None
     try:
-        with os.fdopen(fd, "wb") as file:
+        with file:
             yield file
             file.flush()
             os.fsync(file.fileno())
@@ -138,7 +178,7 @@ def private_staging_dir(parent: Path) -> Iterator[Path]:
     """A new directory in `parent` that only its owner can access, to make key files in before
     they are moved into place. Files still in it when it is removed are wiped."""
     try:
-        path = osutil.create_private_temp_dir(parent, ".paddy-", ".tmp")
+        _, path = _create_temporary(parent, ".paddy-", ".tmp", lambda name: oschmod.mkdir(name, PRIVATE_DIR))
     except OSError as error:
         raise PaddyError(f"cannot write to {parent}: {error.strerror or error}") from None
     try:
@@ -150,16 +190,19 @@ def private_staging_dir(parent: Path) -> Iterator[Path]:
 
 
 @contextlib.contextmanager
-def key_lock(file: BinaryIO, path: Path, *, exclusive: bool) -> Iterator[None]:
-    """Take the same lock the core holds while it uses a pad, failing if it is busy."""
-    try:
-        osutil.lock(file.fileno(), exclusive=exclusive, blocking=False)
-    except BlockingIOError:
-        raise PaddyError(f"key is in use by another process: {path}") from None
+def key_lock(file: BinaryIO, path: Path) -> Iterator[None]:
+    """Lock a key against the core, which locks it while it uses the pad, failing if it is busy.
+
+    The lock is exclusive even to read the key, as filelock has no shared locks. On POSIX it is the
+    core's (fs4's) own: flock over the whole file. On Windows, filelock locks the first byte, which
+    the core's lock over the whole file overlaps, so the two exclude each other all the same.
+    """
+    if not lock_descriptor(file.fileno(), blocking=False):
+        raise PaddyError(f"key is in use by another process: {path}")
     try:
         yield
     finally:
-        osutil.unlock(file.fileno())
+        unlock_descriptor(file.fileno())
 
 
 def wipe(path: Path) -> None:
@@ -169,7 +212,7 @@ def wipe(path: Path) -> None:
     blocks around, which is why keys should be stored on an encrypted volume.
     """
     with interrupts.deferred(f"erasing {path}: finishing first, so that none of the key is left behind"):
-        with open(path, "r+b") as file, key_lock(file, path, exclusive=True):
+        with open(path, "r+b") as file, key_lock(file, path):
             _erase(file)
         # Once closed, as Windows can't delete an open file. A process that opens it meanwhile
         # finds zeros, which the core treats as used pad.
@@ -190,15 +233,15 @@ def _erase(file: BinaryIO) -> None:
 def copy_key(source: Path, destination: Path, *, armored: bool, checksum: bool) -> None:
     """Export a key to a new file (never overwriting), optionally ASCII-armored."""
     try:
-        fd = osutil.create_private_file(destination)
+        output = oschmod.open_new(destination, "xb", PRIVATE_FILE)
     except FileExistsError:
         raise PaddyError(f"{destination} already exists; refusing to overwrite it") from None
     except OSError as error:
         raise PaddyError(f"cannot create {destination}: {error.strerror}") from None
 
     try:
-        with os.fdopen(fd, "wb") as output, open(source, "rb") as key:
-            with key_lock(key, source, exclusive=False):
+        with output, open(source, "rb") as key:
+            with key_lock(key, source):
                 if armored:
                     armor.encode(key, output, armor.KEY, checksum=checksum)
                 else:
@@ -248,9 +291,9 @@ class Contact:
         return self
 
     def create(self, card: dict[str, str]) -> None:
-        osutil.make_private_dirs(home())
+        make_private_dirs(home())
         try:
-            osutil.make_private_dir(self.path)
+            oschmod.mkdir(self.path, PRIVATE_DIR)
         except FileExistsError:
             raise PaddyError(f"contact already exists: {self.username}") from None
         self.save_card(card)
@@ -272,7 +315,7 @@ class Contact:
             for path in paths:
                 if path.is_file():
                     file = stack.enter_context(open(path, "r+b"))
-                    stack.enter_context(key_lock(file, path, exclusive=True))
+                    stack.enter_context(key_lock(file, path))
                     files.append(file)
             for file in files:
                 _erase(file)
@@ -322,7 +365,7 @@ class Contact:
         if path.exists():
             raise PaddyError(f"{self.username} already has a {KIND_LABELS[kind]} key named {keyname}")
         with contextlib.suppress(FileExistsError):
-            osutil.make_private_dir(path.parent)
+            oschmod.mkdir(path.parent, PRIVATE_DIR)
         self._forget_usage(kind, keyname)
         return path
 
@@ -376,22 +419,12 @@ class Contact:
             offsets[kind] = mapping
         return offsets
 
-    @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
-        """Hold the contact's lock, waiting for it if need be.
+    def _locked(self) -> FileLock:
+        """The contact's lock, which waits for it if need be when entered.
 
         It is a lock file rather than the directory itself, which Windows can't open.
         """
-        flags = os.O_RDWR | os.O_CREAT | osutil.O_BINARY | osutil.O_NOINHERIT
-        fd = os.open(self.path / ".lock", flags, 0o600)
-        try:
-            osutil.lock(fd, exclusive=True, blocking=True)
-            try:
-                yield
-            finally:
-                osutil.unlock(fd)
-        finally:
-            os.close(fd)
+        return FileLock(self.path / ".lock", mode=PRIVATE_FILE)
 
     @contextlib.contextmanager
     def _edit_offsets(self) -> Iterator[dict[str, dict[str, int]]]:

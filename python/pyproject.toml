@@ -11,6 +11,8 @@ description = "Information-theoretically secure encryption and authentication: C
 license = "Unlicense"
 requires-python = ">=3.12"
 dependencies = [
+	"filelock>=3.30",
+	"oschmod>=0.7",
 	"randeval>=0.1",
 ]
 

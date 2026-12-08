@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+import oschmod
+
 from . import armor, core, interrupts, osutil
 from .errors import CoreFailure, PaddyError
 from .store import (
@@ -26,6 +28,7 @@ from .store import (
     KIND_LABELS,
     KINDS,
     MAX_KEY_SIZE,
+    PRIVATE_FILE,
     SEND_OFFSET_THRESHOLD_CELLS,
     STANDARD_FIELDS,
     Contact,
@@ -652,7 +655,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     with private_staging_dir(staging_parent) as staging:
         pad = staging / "key"
         core.generate(pad, args.size, sources, rdseed=args.rdseed, stdin=stdin)
-        os.chmod(pad, 0o600)
+        oschmod.set_mode(pad, PRIVATE_FILE)
 
         if destination is not None:
             move_new_file(pad, destination)

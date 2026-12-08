@@ -84,7 +84,7 @@ def sample_key(path: Path, sample_size: int | None, *, armored: bool) -> tuple[b
         if armored:
             armor.decode(file, sampler, armor.KEY)
         else:
-            with key_lock(file, path, exclusive=False):
+            with key_lock(file, path):
                 while chunk := file.read(_READ_SIZE):
                     sampler.write(chunk)
     return sampler.result()
