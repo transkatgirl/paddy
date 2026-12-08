@@ -1,8 +1,9 @@
 [package]
-name    = "paddy"
-version = "0.1.0"
-license = "Unlicense"
-edition = "2024"
+name        = "paddy"
+version     = "0.1.0"
+edition     = "2024"
+description = "Information-theoretically secure encryption and authentication"
+license     = "Unlicense"
 
 [dependencies]
 arrayref = "0.3.9"
