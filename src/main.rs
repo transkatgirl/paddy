@@ -303,8 +303,8 @@ fn main() -> ExitCode {
                 Err(error)
                     if offset.is_some()
                         && !offset_mode
-                        && error != "input length is invalid"
-                        && error != "input is too large" =>
+                        && error
+                            == "unable to decrypt message; pad may be wrong, already used, or the message may be corrupted" =>
                 {
                     pad.decrypt(data, None)
                 }
