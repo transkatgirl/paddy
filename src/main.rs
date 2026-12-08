@@ -40,8 +40,12 @@ fn generate(
         let mut paths = HashSet::with_capacity(sources.len());
 
         for source in sources.map(PathBuf::from) {
-            if paths.insert(source.canonicalize()?) {
+            let canonicalized = source.canonicalize()?;
+
+            if paths.insert(canonicalized.clone()) {
                 items.push(([0u8; BLOCK_SIZE], File::open(source)?));
+
+                eprintln!("source: {}", canonicalized.to_string_lossy());
             }
         }
 
@@ -53,6 +57,8 @@ fn generate(
         .write(true)
         .create_new(true)
         .open(path)?;
+
+    eprintln!("pad: {}", path.to_string_lossy());
 
     if let Err(error) = FileExt::try_lock(&file) {
         return Err(match error {
@@ -70,7 +76,11 @@ fn generate(
         });
     }
 
-    for _ in 0..(kilocells.saturating_mul(16)) {
+    for i in 0..(kilocells.saturating_mul(16)) {
+        if i % 16 == 0 {
+            eprintln!("generating {}/{kilocells} MB...", (i / 16) + 1);
+        }
+
         thread::scope(|s| {
             let handles = sources
                 .iter_mut()
@@ -194,14 +204,31 @@ fn main() -> ExitCode {
     }
 
     let output = match encrypt {
-        true => pad.encrypt(&input, min_length).map(|(offset, output)| {
-            if offset_mode {
-                encode_offset_message(output, offset)
-            } else {
+        true => {
+            eprintln!(
+                "pad: {}\nencrypting {} bytes (send_offset: {}, min_length: {:?})...",
+                path.to_string_lossy(),
+                input.len(),
+                offset_mode,
+                min_length,
+            );
+
+            pad.encrypt(&input, min_length).map(|mut output| {
+                if offset_mode {
+                    output.data = encode_offset_message(output.data, output.offset)
+                }
+
                 output
-            }
-        }),
+            })
+        }
         false => {
+            eprintln!(
+                "pad: {}\ndecrypting {} bytes (require_offset: {})...",
+                path.to_string_lossy(),
+                input.len(),
+                offset_mode
+            );
+
             let (data, offset) = decode_offset_message(input);
 
             if offset.is_none() && offset_mode {
@@ -209,7 +236,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            pad.decrypt(&data, offset).map(|(_, output)| output)
+            pad.decrypt(&data, offset)
         }
     };
 
@@ -220,9 +247,28 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
 
+            if encrypt {
+                eprintln!(
+                    "offset: {}/{} ({:.2}%)\nconsumed: {} ({:.2}%)\n",
+                    output.offset,
+                    pad.len(),
+                    (output.offset as f64 / pad.len() as f64) * 100.0,
+                    output.cells,
+                    (output.cells as f64 / pad.len() as f64) * 100.0,
+                );
+            } else {
+                eprintln!(
+                    "offset: {}/{}\nconsumed: {} ({:.2}%)\n",
+                    output.offset,
+                    pad.len(),
+                    output.cells,
+                    (output.cells as f64 / pad.len() as f64) * 100.0,
+                );
+            }
+
             let mut stdout = io::stdout().lock();
 
-            if let Err(error) = stdout.write_all(&output).and_then(|_| stdout.flush()) {
+            if let Err(error) = stdout.write_all(&output.data).and_then(|_| stdout.flush()) {
                 eprintln!("failed to write to stdout: {error}");
                 return ExitCode::FAILURE;
             }

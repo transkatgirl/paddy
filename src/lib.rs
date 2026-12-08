@@ -17,7 +17,7 @@ pub const KEY_SIZE: usize = polyval::KEY_SIZE + TAG_SIZE;
 
 pub struct Pad<T, H>
 where
-    T: AsMut<[u8]>,
+    T: AsMut<[u8]> + AsRef<[u8]>,
 {
     pub pad: T,
     pub handle: H,
@@ -81,8 +81,19 @@ impl<'a> From<&'a mut [u8]> for Pad<&'a mut [u8], ()> {
 
 impl<T, H> Pad<T, H>
 where
-    T: AsMut<[u8]>,
+    T: AsMut<[u8]> + AsRef<[u8]>,
 {
+    pub fn len(&self) -> u32 {
+        self.pad
+            .as_ref()
+            .as_chunks::<CELL_SIZE>()
+            .0
+            .len()
+            .min(u32::MAX as usize) as u32
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pad.as_ref().as_chunks::<CELL_SIZE>().0.is_empty()
+    }
     fn allocate(&mut self, offset: u32, cells: u32) -> Option<(u32, &mut [[u8; CELL_SIZE]])> {
         let chunks = self.pad.as_mut().as_chunks_mut::<CELL_SIZE>().0;
         let offset = offset as usize;
@@ -125,7 +136,7 @@ where
         &mut self,
         data: &[u8],
         min_length: Option<u32>,
-    ) -> Result<(u32, Vec<u8>), String> {
+    ) -> Result<PadOperationOutput, String> {
         let length = u32::try_from(data.len())
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
         let padme = |length: usize| {
@@ -152,9 +163,17 @@ where
             *cell = [0; CELL_SIZE];
         }
 
-        Ok((position, encrypted))
+        Ok(PadOperationOutput {
+            offset: position,
+            cells,
+            data: encrypted,
+        })
     }
-    pub fn decrypt(&mut self, data: &[u8], offset: Option<u32>) -> Result<(u32, Vec<u8>), String> {
+    pub fn decrypt(
+        &mut self,
+        data: &[u8],
+        offset: Option<u32>,
+    ) -> Result<PadOperationOutput, String> {
         let body = data
             .len()
             .checked_sub(TAG_SIZE)
@@ -171,7 +190,11 @@ where
                     *cell = [0; CELL_SIZE];
                 }
 
-                return Ok((position, decrypted));
+                return Ok(PadOperationOutput {
+                    offset: position,
+                    cells,
+                    data: decrypted,
+                });
             }
         } else {
             let mut offset = 0;
@@ -182,7 +205,11 @@ where
                         *cell = [0; CELL_SIZE];
                     }
 
-                    return Ok((position, decrypted));
+                    return Ok(PadOperationOutput {
+                        offset: position,
+                        cells,
+                        data: decrypted,
+                    });
                 }
 
                 let Some(next) = position.checked_add(1) else {
@@ -194,6 +221,12 @@ where
 
         Err("unable to decrypt message; pad may be wrong, already used, or the message may be corrupted".to_string())
     }
+}
+
+pub struct PadOperationOutput {
+    pub offset: u32,
+    pub cells: u32,
+    pub data: Vec<u8>,
 }
 
 fn mac(mac_pad: &[u8; KEY_SIZE], position: u32, ciphertext: &[u8]) -> [u8; TAG_SIZE] {
