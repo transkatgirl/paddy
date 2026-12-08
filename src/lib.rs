@@ -138,7 +138,7 @@ where
         let body = data
             .len()
             .checked_sub(TAG_SIZE)
-            .filter(|body| *body > 0)
+            .filter(|body| *body > 4)
             .ok_or_else(|| "input length is invalid".to_string())?;
         let cells = u32::try_from(body.div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| "input is too large".to_string())?;
@@ -209,10 +209,6 @@ fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8
     }
 
     let mut output = Vec::with_capacity(data.len());
-
-    if data.len() < 4 {
-        return None;
-    }
 
     let mut data = data.iter().copied().zip(data_pad).map(|(d, s)| d ^ s);
 

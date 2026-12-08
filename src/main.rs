@@ -129,6 +129,11 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.len() > 0 {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+
     let mut pad = match Pad::open(&path) {
         Ok(pad) => pad,
         Err(error) => {
@@ -148,13 +153,13 @@ fn main() -> ExitCode {
         false => pad.decrypt(&input),
     };
 
-    if let Err(error) = pad.sync() {
-        eprintln!("error syncing pad: {error}");
-        return ExitCode::FAILURE;
-    };
-
     match output {
         Ok(output) => {
+            if let Err(error) = pad.sync() {
+                eprintln!("error syncing pad: {error}");
+                return ExitCode::FAILURE;
+            };
+
             let mut stdout = io::stdout().lock();
 
             if let Err(error) = stdout.write_all(&output).and_then(|_| stdout.flush()) {
