@@ -4,6 +4,7 @@ Limitations:
 - PAD MUST BE TRULY RANDOM
     - Do not use /dev/(u)random as your sole randomness source; It should only be used to whiten a TRNG
 - DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
+    - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
 - Decrypting without require offset has worst-case cost of O(Pad*Input)
 - Broken or closed stdout will still erase pad
@@ -160,8 +161,8 @@ fn main() -> ExitCode {
         .next()
         .map(|a| a.into_string().ok().and_then(|a| a.parse::<bool>().ok()))
     {
-        Some(Some(a)) => a,
-        None => false,
+        Some(Some(a)) => Some(a),
+        None => None,
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -204,6 +205,8 @@ fn main() -> ExitCode {
         eprintln!("failed to read from stdin: {error}");
         return ExitCode::FAILURE;
     }
+
+    let offset_mode = offset_mode.unwrap_or_else(|| pad.len() > 1024 * 8);
 
     let output = match encrypt {
         true => {

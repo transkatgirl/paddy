@@ -154,6 +154,11 @@ where
             - TAG_SIZE;
         let cells = u32::try_from((padded_length).div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
+        if cells > self.len() {
+            return Err(format!(
+                "pad does not contain enough space to allocate {cells} cells"
+            ));
+        }
 
         let (position, pad) = self.allocate(0, cells).ok_or_else(|| {
             format!("pad does not contain enough space to allocate {cells} cells")
@@ -185,6 +190,9 @@ where
             .ok_or_else(|| "input length is invalid".to_string())?;
         let cells = u32::try_from(body.div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| "input is too large".to_string())?;
+        if cells > self.len() {
+            return Err("input is too large".to_string());
+        }
 
         if let Some(position) = offset {
             if let Some(pad) = self.get(position, cells)
