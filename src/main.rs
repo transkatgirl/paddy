@@ -17,7 +17,7 @@ fn generate(
     sources: impl ExactSizeIterator<Item = OsString>,
     kilocells: u32,
 ) -> io::Result<()> {
-    const BLOCK_SIZE: usize = CELL_SIZE * 1024;
+    const BLOCK_SIZE: usize = CELL_SIZE * 64;
 
     let path = path.as_ref();
 
@@ -53,7 +53,7 @@ fn generate(
         });
     }
 
-    for _ in 0..kilocells {
+    for _ in 0..(kilocells * 16) {
         thread::scope(|s| {
             let handles = sources
                 .iter_mut()

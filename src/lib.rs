@@ -118,9 +118,9 @@ where
             let mask = (1u64 << (e - s)) - 1;
             (length + mask) & !mask
         };
+        let padded_length = padme(4 + length as u64 + TAG_SIZE as u64);
         let cells = u32::try_from(
-            (padme(4 + length as u64 + TAG_SIZE as u64) - TAG_SIZE as u64)
-                .div_ceil((CELL_SIZE - KEY_SIZE) as u64),
+            (padded_length - TAG_SIZE as u64).div_ceil((CELL_SIZE - KEY_SIZE) as u64),
         )
         .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
 
@@ -128,7 +128,8 @@ where
             format!("pad does not contain enough space to allocate {cells} cells")
         })?;
 
-        let encrypted = encrypt(position, pad, data);
+        let mut encrypted = encrypt(position, pad, data);
+        encrypted.truncate(padded_length as usize);
 
         for cell in pad {
             *cell = [0; CELL_SIZE];
