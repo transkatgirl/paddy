@@ -91,13 +91,28 @@ def parse_card(data: object) -> dict[str, str]:
     return ordered
 
 
+def move_new_file(source: Path, destination: Path) -> None:
+    """Move a file to `destination`, which is never overwritten: if anything is there, the file
+    stays at `source` and PaddyError is raised."""
+    # Not cut short between the steps of the move, after which wiping `source` on the way out
+    # would erase the file at `destination` too.
+    with interrupts.deferred(None):
+        try:
+            osutil.rename_no_replace(source, destination)
+        except FileExistsError:
+            raise PaddyError(f"{destination} already exists; refusing to overwrite it") from None
+
+
 @contextlib.contextmanager
-def atomic_file(path: Path, *, discard: Callable[[Path], None] = os.unlink) -> Iterator[BinaryIO]:
+def atomic_file(
+    path: Path, *, discard: Callable[[Path], None] = os.unlink, replace: bool = True
+) -> Iterator[BinaryIO]:
     """Write a new file that only replaces `path` once complete, so readers never see a partial write.
 
     The temporary file is created on entry, so an unwritable destination fails before any work
     is done. If the write fails, the temporary file is removed with `discard` (use `wipe` for
-    key material).
+    key material). With `replace` false, a file that has appeared at `path` meanwhile is never
+    replaced; PaddyError is raised instead.
     """
     try:
         fd, tmp = osutil.create_private_temp_file(path.parent, f".{path.name}.", ".tmp")
@@ -108,11 +123,30 @@ def atomic_file(path: Path, *, discard: Callable[[Path], None] = os.unlink) -> I
             yield file
             file.flush()
             os.fsync(file.fileno())
-        os.replace(tmp, path)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            move_new_file(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             discard(tmp)
         raise
+
+
+@contextlib.contextmanager
+def private_staging_dir(parent: Path) -> Iterator[Path]:
+    """A new directory in `parent` that only its owner can access, to make key files in before
+    they are moved into place. Files still in it when it is removed are wiped."""
+    try:
+        path = osutil.create_private_temp_dir(parent, ".paddy-", ".tmp")
+    except OSError as error:
+        raise PaddyError(f"cannot write to {parent}: {error.strerror or error}") from None
+    try:
+        yield path
+    finally:
+        for entry in path.iterdir():
+            wipe(entry)
+        path.rmdir()
 
 
 @contextlib.contextmanager
@@ -136,15 +170,21 @@ def wipe(path: Path) -> None:
     """
     with interrupts.deferred(f"erasing {path}: finishing first, so that none of the key is left behind"):
         with open(path, "r+b") as file, key_lock(file, path, exclusive=True):
-            remaining = os.fstat(file.fileno()).st_size
-            zeros = memoryview(bytes(1 << 20))
-            while remaining:
-                remaining -= file.write(zeros[: min(remaining, len(zeros))])
-            file.flush()
-            os.fsync(file.fileno())
+            _erase(file)
         # Once closed, as Windows can't delete an open file. A process that opens it meanwhile
         # finds zeros, which the core treats as used pad.
         os.unlink(path)
+
+
+def _erase(file: BinaryIO) -> None:
+    """Overwrite an open file with zeros, through to the disk."""
+    remaining = os.fstat(file.fileno()).st_size
+    zeros = memoryview(bytes(1 << 20))
+    file.seek(0)
+    while remaining:
+        remaining -= file.write(zeros[: min(remaining, len(zeros))])
+    file.flush()
+    os.fsync(file.fileno())
 
 
 def copy_key(source: Path, destination: Path, *, armored: bool, checksum: bool) -> None:
@@ -216,11 +256,29 @@ class Contact:
         self.save_card(card)
 
     def delete(self) -> None:
-        """Delete the contact, securely erasing its keys first."""
-        for kind in KINDS:
-            for keyname in self.keys(kind):
-                wipe(self.key_path(kind, keyname))
-        shutil.rmtree(self.path)
+        """Delete the contact, securely erasing its keys first.
+
+        Every file in its key directories is erased, including temporary files left behind by an
+        import or generation that was killed. All of them are locked before any is erased, so a
+        key that another process is using stops the deletion before anything is lost.
+        """
+        paths = [
+            Path(root) / name for kind in KINDS for root, _, names in os.walk(self.path / kind) for name in names
+        ]
+        with interrupts.deferred(
+            f"deleting {self.username}: finishing first, so that no key is left half erased"
+        ), contextlib.ExitStack() as stack:
+            files = []
+            for path in paths:
+                if path.is_file():
+                    file = stack.enter_context(open(path, "r+b"))
+                    stack.enter_context(key_lock(file, path, exclusive=True))
+                    files.append(file)
+            for file in files:
+                _erase(file)
+            # Closed before removal, as Windows can't delete an open file.
+            stack.close()
+            shutil.rmtree(self.path)
 
     # -- card ---------------------------------------------------------------------------
 
@@ -269,7 +327,7 @@ class Contact:
         return path
 
     def rename_key(self, kind: str, old: str, new: str) -> None:
-        os.rename(self.key_path(kind, old), self.new_key_path(kind, new))
+        move_new_file(self.key_path(kind, old), self.new_key_path(kind, new))
         self._rename_usage(kind, old, new)
 
     def delete_key(self, kind: str, keyname: str) -> None:

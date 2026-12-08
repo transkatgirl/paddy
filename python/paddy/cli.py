@@ -33,7 +33,9 @@ from .store import (
     copy_key,
     format_size,
     is_valid_name,
+    move_new_file,
     parse_card,
+    private_staging_dir,
     wipe,
 )
 
@@ -81,6 +83,16 @@ def parse_ref(text: str) -> tuple[str, str] | None:
     return None
 
 
+def looks_like_ref(text: str) -> bool:
+    """Whether `text`, which isn't a valid username:keyname, was probably meant as one rather than
+    as a path: it has a colon, and no directory separator."""
+    head, separator, _ = text.partition(":")
+    if not separator or any(sep in text for sep in (os.sep, os.altsep) if sep):
+        return False
+    # On Windows, C:key is a path on drive C.
+    return not (osutil.WINDOWS and len(head) == 1 and head.isalpha())
+
+
 def parse_size(text: str) -> int:
     """Parse a size such as 512K, 8M, 8MiB or 1G; plain numbers are MiB."""
     match = _SIZE_RE.fullmatch(text.strip())
@@ -115,9 +127,9 @@ def min_length(text: str) -> int:
     try:
         value = int(text)
     except ValueError:
-        value = -1
-    if not 0 <= value <= _U32_MAX:
-        raise argparse.ArgumentTypeError(f"invalid length {text!r}: must be a number of bytes")
+        value = 0
+    if not 1 <= value <= _U32_MAX:
+        raise argparse.ArgumentTypeError(f"invalid length {text!r}: must be a number of bytes from 1 to {_U32_MAX}")
     return value
 
 
@@ -278,14 +290,22 @@ def names_stdin(path: str) -> bool:
     return False
 
 
-def record_usage(key: KeyTarget, kind: str, result: core.CoreResult) -> None:
-    if key.ref is None:
+def record_usage(key: KeyTarget, kind: str, result: core.CoreResult | None) -> None:
+    """Record how much of a key the core used, if it ran.
+
+    Called once the result has been written out, or has failed to be: the pad is spent either way,
+    and a failure to record that only warrants a warning.
+    """
+    if key.ref is None or result is None:
         return
     if (next_offset := result.next_offset()) is None:
         warn("could not tell how much of the key was used, so its usage was not recorded")
         return
     contact, keyname = key.ref
-    contact.record_usage(kind, keyname, next_offset)
+    try:
+        contact.record_usage(kind, keyname, next_offset)
+    except (PaddyError, OSError) as error:
+        warn(f"the key's usage could not be recorded: {error}")
 
 
 def selected_kinds(args: argparse.Namespace) -> tuple[str, ...]:
@@ -496,7 +516,7 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
         head = source.read(armor.SNIFF_SIZE)
         armored = armor.contains_armor(head)
 
-        with atomic_file(destination, discard=wipe) as file:
+        with atomic_file(destination, discard=wipe, replace=False) as file:
             output = SizeLimit(
                 file,
                 MAX_KEY_SIZE,
@@ -576,6 +596,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         export: Path | None = Path(args.export)
     elif args.target is not None:
         reference = parse_ref(args.target)
+        if reference is None and looks_like_ref(args.target):
+            raise PaddyError(
+                f"invalid key reference {args.target!r}: usernames and keynames are lowercase alphanumeric "
+                f"(to export to a file by that name, write {os.path.join(os.curdir, args.target)})"
+            )
         export = None if reference else Path(args.target)
     else:
         raise PaddyError("give a username:keyname to store the key under, an export path, or both")
@@ -598,17 +623,22 @@ def cmd_generate(args: argparse.Namespace) -> int:
     # The core XORs all of its sources together, and the operating system's generator is always
     # mixed in as a whitener (see core.generate).
     sources = []
+    stdin: BinaryIO | None = None
     for source in args.source:
         if source == "-" or names_stdin(source):
-            raise PaddyError(
-                "--source can't be standard input, which carries the operating system's generator to "
-                "the core; give a device, or a named pipe that your program writes to"
-            )
+            # The core runs in a process group of its own (see core.run), which can't read the terminal.
+            if sys.stdin is None or sys.stdin.isatty():
+                raise PaddyError(
+                    "--source - reads standard input, which is a terminal or closed; pipe the random "
+                    "source into paddy, or give its path"
+                )
+            stdin = sys.stdin.buffer
+            continue
         # Windows device paths (\\.\COM3, say) may not report that they exist.
         device = osutil.WINDOWS and source.startswith(("\\\\.\\", "\\\\?\\"))
         if not device and not os.path.exists(source):
             raise PaddyError(f"no such entropy source: {source}")
-        # Absolute, so that the core can't take it for one of its own sources (`-` or `rdseed`).
+        # Absolute, so that the core can't take it for one of its own sources (`-`, `getrandom`, ...).
         sources.append(os.path.abspath(source))
     if not args.source and not args.rdseed:
         warn(
@@ -616,36 +646,34 @@ def cmd_generate(args: argparse.Namespace) -> int:
             "from a true random source, with it only whitening that (see --source and --rdseed)"
         )
 
-    with contextlib.ExitStack() as stack:
+    # The core creates the key with the default permissions, so it is generated in a private
+    # directory beside where it goes, and only moved into place once complete.
+    staging_parent = destination.parent if destination is not None else export.parent
+    with private_staging_dir(staging_parent) as staging:
+        pad = staging / "key"
+        core.generate(pad, args.size, sources, rdseed=args.rdseed, stdin=stdin)
+        os.chmod(pad, 0o600)
+
         if destination is not None:
+            move_new_file(pad, destination)
             pad = destination
-        elif export is not None and not args.armor:
+        elif not args.armor:
+            move_new_file(pad, export)
             pad = export
-        else:
-            pad = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="paddy-generate-"))) / "key"
 
-        try:
-            core.generate(pad, args.size, sources, rdseed=args.rdseed)
-            os.chmod(pad, 0o600)
-        except BaseException:
-            if pad.exists():
-                wipe(pad)
-            raise
-
-        try:
-            if export is not None and pad != export:
+        # Otherwise, the key exported is a copy (made to be armored, or of the stored key). The
+        # staging directory wipes a key left in it.
+        if export is not None and pad != export:
+            try:
                 copy_key(pad, export, armored=args.armor, checksum=checksum)
-        except BaseException:
-            if reference is not None:
-                flags = (" --armor" if args.armor else "") + (" --receiving" if kind == "recv" else "")
-                warn(
-                    f"the key was stored as {reference[0]}:{reference[1]} but not exported; export it "
-                    f"with `paddy keys {reference[0]} export {reference[1]} PATH{flags}`"
-                )
-            raise
-        finally:
-            if destination is None and pad != export:
-                wipe(pad)  # temporary copy made only so it could be armored
+            except BaseException:
+                if reference is not None:
+                    flags = (" --armor" if args.armor else "") + (" --receiving" if kind == "recv" else "")
+                    warn(
+                        f"the key was stored as {reference[0]}:{reference[1]} but not exported; export it "
+                        f"with `paddy keys {reference[0]} export {reference[1]} PATH{flags}`"
+                    )
+                raise
 
     size = format_size(args.size * MiB)
     if reference is not None:
@@ -660,19 +688,17 @@ def cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
-def selftest_targets(spec: str) -> list[tuple[str, Path | bytes]]:
+def selftest_targets(spec: str) -> list[tuple[str, Path, bool]]:
+    """The keys `selftest` tests: (label, key file, whether it is armored)."""
     if ref := parse_ref(spec):
         contact = Contact(ref[0]).require()
         return [
-            (f"{spec} ({KIND_LABELS[kind]} key)", contact.key_path(kind, ref[1]))
+            (f"{spec} ({KIND_LABELS[kind]} key)", contact.key_path(kind, ref[1]), False)
             for kind in contact.require_any_key(KINDS, ref[1])
         ]
 
     path = key_file(spec)
-    if armor.is_armored_file(path):
-        with open(path, "rb") as file:
-            return [(spec, armor.decode_bytes(file.read(), armor.KEY))]
-    return [(spec, path)]
+    return [(spec, path, armor.is_armored_file(path))]
 
 
 VERDICT_NOTES = {
@@ -688,11 +714,11 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     from . import selftest  # numpy, scipy and randeval are slow to import
 
     exit_code = 0
-    for index, (label, source) in enumerate(targets):
+    for index, (label, path, armored) in enumerate(targets):
         if index:
             print()
 
-        sample, total, unused, sampled = selftest.sample_key(source, args.sample_size)
+        sample, total, unused, sampled = selftest.sample_key(path, args.sample_size, armored=armored)
         print(f"{label}: {format_size(total * CELL_SIZE)}, {unused} of {total} cells unused")
         if sampled == 0:
             print("nothing to test: every cell of this key has been used")
@@ -745,29 +771,35 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     if args.output in (None, "-") and sys.stdout.isatty() and not args.armor:
         raise PaddyError("refusing to write binary ciphertext to a terminal; use --armor or --output")
 
-    with output_to(args.output) as output:
-        plaintext = read_input(args.input)
-        # The core erases the pad before it writes the message, and this process writes it out after.
-        interrupts.hold("encrypting: finishing first, as the pad is being spent and stopping now would lose the message")
-        result = core.encrypt(key.path, plaintext, send_offset=send_offset, min_length=args.min_length)
+    result = None
+    try:
+        with output_to(args.output) as output:
+            plaintext = read_input(args.input)
+            # The core erases the pad before it writes the message, and this process writes it out after.
+            interrupts.hold("encrypting: finishing first, as the pad is being spent and stopping now would lose the message")
+            result = core.encrypt(key.path, plaintext, send_offset=send_offset, min_length=args.min_length)
+            ciphertext = result.stdout
+            output.write(armor.encode_bytes(ciphertext, armor.MESSAGE, checksum=checksum) if args.armor else ciphertext)
+    finally:
         record_usage(key, "send", result)
-        ciphertext = result.stdout
-        output.write(armor.encode_bytes(ciphertext, armor.MESSAGE, checksum=checksum) if args.armor else ciphertext)
     return 0
 
 
 def cmd_decrypt(args: argparse.Namespace) -> int:
     key = resolve_key(args.key, "recv")
 
-    with output_to(args.output) as output:
-        ciphertext = read_input(args.input)
-        if armor.contains_armor(ciphertext):
-            ciphertext = armor.decode_bytes(ciphertext, armor.MESSAGE)
-        # The core erases the pad before it writes the data, and this process writes it out after.
-        interrupts.hold("decrypting: finishing first, as the pad is being erased and stopping now would lose the data")
-        result = core.decrypt(key.path, ciphertext, require_offset=args.require_offset)
+    result = None
+    try:
+        with output_to(args.output) as output:
+            ciphertext = read_input(args.input)
+            if armor.contains_armor(ciphertext):
+                ciphertext = armor.decode_bytes(ciphertext, armor.MESSAGE)
+            # The core erases the pad before it writes the data, and this process writes it out after.
+            interrupts.hold("decrypting: finishing first, as the pad is being erased and stopping now would lose the data")
+            result = core.decrypt(key.path, ciphertext, require_offset=args.require_offset)
+            output.write(result.stdout)
+    finally:
         record_usage(key, "recv", result)
-        output.write(result.stdout)
     return 0
 
 
@@ -900,7 +932,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="PATH",
-        help="device or named pipe to mix in as an entropy source (repeatable); the operating system's generator is always mixed in",
+        help=(
+            "device, named pipe, or - for standard input, to mix in as an entropy source (repeatable); "
+            "the operating system's generator is always mixed in"
+        ),
     )
     p.add_argument("--receiving", action="store_true", help="store the key as a receiving key")
     add_armor_options(p, "exported key", checksum=True)

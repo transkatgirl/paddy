@@ -1,5 +1,5 @@
-"""What differs between POSIX and Windows: file locks, owner-only files and directories, and keeping
-the terminal's Ctrl-C away from child processes.
+"""What differs between POSIX and Windows: file locks, owner-only files and directories, renaming
+without replacing, and keeping the terminal's Ctrl-C away from child processes.
 
 On Windows, files and directories are made owner-only with a protected DACL, as the mode 0o700 or
 0o600 does on POSIX. Locks are taken as the core's fs4 takes them (flock on POSIX, LockFileEx over
@@ -9,6 +9,7 @@ the whole file on Windows), so the two exclude each other.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import secrets
 import subprocess
@@ -133,6 +134,48 @@ def create_private_temp_file(directory: Path, prefix: str, suffix: str) -> tuple
         except FileExistsError:
             continue
     raise FileExistsError(f"no unused temporary file name in {directory}")
+
+
+def create_private_temp_dir(directory: Path, prefix: str, suffix: str) -> Path:
+    """Like tempfile.mkdtemp, but owner-only on Windows too (see make_private_dir)."""
+    for _ in range(100):
+        path = directory / f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            make_private_dir(path)
+            return path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"no unused temporary directory name in {directory}")
+
+
+def rename_no_replace(source: Path, destination: Path) -> None:
+    """Rename a file, raising FileExistsError if anything is at `destination` (where os.rename
+    would replace it on POSIX). If this raises, the file is still at `source` alone.
+
+    Windows renames this way already. On POSIX, the file is hard-linked to its new name, which
+    fails if the name is taken, and then unlinked from its old one. Filesystems without hard links
+    (FAT, say) fall back to checking before renaming, which leaves a moment in which another
+    process could take the name.
+    """
+    if WINDOWS:
+        os.rename(source, destination)
+        return
+
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.path.lexists(destination):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination)) from None
+        os.rename(source, destination)
+        return
+
+    try:
+        os.unlink(source)
+    except BaseException:
+        os.unlink(destination)
+        raise
 
 
 if WINDOWS:

@@ -1,0 +1,17 @@
+# Paddy
+
+Paddy implements [information-theoretically secure](https://en.wikipedia.org/wiki/Information-theoretic_security) encryption and authentication through the use of [one-time pads](https://en.wikipedia.org/wiki/One-time_pad) + [Wegman-Carter tags](https://www.lysator.liu.se/~jc/mthesis/5_Unconditionally_secure_au.html).
+
+## Usage
+
+Paddy consists of two parts:
+1. A minimal human-written Rust binary which implements key generation and message encryption/decryption.
+2. A Python3 wrapper which implements key and contact management through a user-friendly CLI inferface.
+
+You can install Paddy with the following commands:
+```bash
+cargo install --path .
+pip install -e python/
+```
+
+After installing, read the [wrapper's README](./python/README.md).

@@ -18,11 +18,13 @@ from pathlib import Path
 
 import numpy as np
 
+from . import armor
 from .store import CELL_SIZE, MAC_KEY_SIZE, key_lock
 
 ALPHA = 0.01  # randeval's significance level
 MAX_WORKERS = 6
 MIN_SAMPLE = 128 * 1024  # 1 Mbit; NIST SP 800-22 recommends at least this much for several tests
+_READ_SIZE = 1024 * CELL_SIZE
 
 # Run the slowest tests first so they don't end up holding up the end of the run.
 _SLOW_TESTS = ("Mann-Kendall", "MultiMCW", "Linear Complexity", "LRS", "MultiMMC", "LZ78Y", "Lempel-Ziv")
@@ -70,37 +72,79 @@ class Report:
         return "PASS"
 
 
-def sample_key(source: Path | bytes, sample_size: int | None) -> tuple[bytes, int, int, int]:
-    """Sample a key file (holding the core's lock, so it can't change underneath) or raw key bytes."""
-    if isinstance(source, bytes):
-        return sample_cells(np.frombuffer(source, dtype=np.uint8), sample_size)
-    with open(source, "rb") as file, key_lock(file, source, exclusive=False):
-        if os.fstat(file.fileno()).st_size < CELL_SIZE:
-            return b"", 0, 0, 0
-        return sample_cells(np.memmap(file, dtype=np.uint8, mode="r"), sample_size)
+def sample_key(path: Path, sample_size: int | None, *, armored: bool) -> tuple[bytes, int, int, int]:
+    """Pick a random sample of a key file's unused cells, in key order.
 
-
-def sample_cells(pad: np.ndarray, sample_size: int | None) -> tuple[bytes, int, int, int]:
-    """Pick a random, in-order sample of the pad's unused cells.
-
-    Returns (sample, total cells, unused cells, sampled cells). Spent cells are zeroed by
-    the core, so they are excluded; a `sample_size` of None tests every unused cell.
+    Returns (sample, total cells, unused cells, sampled cells). The key is read through once, so
+    that only the sample is held in memory however large the key is. A raw key is read holding the
+    core's lock, so it can't change underneath; an armored one is decoded as it is read.
     """
-    cells = pad[: len(pad) // CELL_SIZE * CELL_SIZE].reshape(-1, CELL_SIZE)
+    sampler = CellSampler(sample_size)
+    with open(path, "rb") as file:
+        if armored:
+            armor.decode(file, sampler, armor.KEY)
+        else:
+            with key_lock(file, path, exclusive=False):
+                while chunk := file.read(_READ_SIZE):
+                    sampler.write(chunk)
+    return sampler.result()
 
-    unused_parts = []
-    for start in range(0, len(cells), 1 << 16):
-        block = cells[start : start + (1 << 16), :MAC_KEY_SIZE]
-        unused_parts.append(np.flatnonzero(np.any(block != 0, axis=1)) + start)
-    unused = np.concatenate(unused_parts) if unused_parts else np.array([], dtype=np.int64)
 
-    if sample_size is not None and len(unused) * CELL_SIZE > sample_size:
-        count = max(1, sample_size // CELL_SIZE)
-        picked = np.sort(np.random.default_rng().choice(unused, size=count, replace=False))
-    else:
-        picked = unused
+class CellSampler:
+    """Takes a uniform random sample of a key's unused cells as the key is written to it.
 
-    return cells[picked].tobytes(), len(cells), len(unused), len(picked)
+    Spent cells are zeroed by the core, so they are excluded; a `sample_size` of None keeps every
+    unused cell. Each unused cell is given a random priority, and the `limit` cells with the lowest
+    ones are kept (bottom-k sampling), so every set of `limit` unused cells is equally likely.
+    """
+
+    def __init__(self, sample_size: int | None) -> None:
+        self.limit = None if sample_size is None else max(1, sample_size // CELL_SIZE)
+        self.cells = 0
+        self.unused = 0
+        self._rng = np.random.default_rng()
+        self._partial = bytearray()  # the start of a cell yet to be completed
+        # (priorities, indices, cells) of the unused cells kept so far, pruned to `limit` now and then.
+        self._kept: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self._kept_count = 0
+
+    def write(self, data: bytes) -> int:
+        self._partial += data
+        whole = len(self._partial) // CELL_SIZE * CELL_SIZE
+        if whole:
+            block = np.frombuffer(self._partial, dtype=np.uint8, count=whole).reshape(-1, CELL_SIZE)
+            self._add(block)
+            del block  # releases the buffer, so that it can be resized
+            del self._partial[:whole]
+        return len(data)
+
+    def _add(self, block: np.ndarray) -> None:
+        unused = np.any(block[:, :MAC_KEY_SIZE] != 0, axis=1)
+        indices = np.flatnonzero(unused) + self.cells
+        self.cells += len(block)
+        self.unused += len(indices)
+        if len(indices):
+            self._kept.append((self._rng.random(len(indices)), indices, block[unused]))
+            self._kept_count += len(indices)
+            # Pruned once twice the limit is reached, so that each cell is copied a bounded number of times.
+            if self.limit is not None and self._kept_count > 2 * self.limit:
+                self._prune()
+
+    def _prune(self) -> None:
+        priorities, indices, cells = (np.concatenate(parts) for parts in zip(*self._kept))
+        if self.limit is not None and len(priorities) > self.limit:
+            lowest = np.argpartition(priorities, self.limit - 1)[: self.limit]
+            priorities, indices, cells = priorities[lowest], indices[lowest], cells[lowest]
+        self._kept = [(priorities, indices, cells)]
+        self._kept_count = len(priorities)
+
+    def result(self) -> tuple[bytes, int, int, int]:
+        """(sample, total cells, unused cells, sampled cells), with the sample in key order."""
+        if not self._kept:
+            return b"", self.cells, self.unused, 0
+        self._prune()
+        _, indices, cells = self._kept[0]
+        return cells[np.argsort(indices)].tobytes(), self.cells, self.unused, len(indices)
 
 
 def run_battery(sample: bytes, progress: Callable[[int, int], None] | None = None) -> list[Outcome]:

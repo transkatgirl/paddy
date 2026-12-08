@@ -9,17 +9,12 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from . import interrupts, osutil
 from .errors import CoreFailure, PaddyError
-
-# Writes the core's input to the pipe, until the core has had enough and closes it.
-Feed = Callable[[BinaryIO], None]
-
 
 @dataclass
 class CoreResult:
@@ -67,28 +62,25 @@ def find_core() -> str:
     )
 
 
-def run(args: list[str], stdin: bytes | Feed | None = None) -> CoreResult:
+def run(args: list[str], stdin: bytes | BinaryIO | None = None) -> CoreResult:
     """Run the core, relaying its stderr live while also capturing it for parsing.
 
-    `stdin` is the core's input: bytes, or a function that writes it (see Feed).
+    `stdin` is the core's input: bytes, a file that the core reads itself, or None for none.
 
     The core runs where the terminal's Ctrl-C can't reach it. If Ctrl-C stops this process
     while the core runs, which interrupts allows only where that is harmless, the core is killed.
     Raises CoreFailure if the core fails.
     """
     command = [find_core(), *args]
+    piped = isinstance(stdin, bytes)
     stdout: list[bytes] = []
     stderr_lines: list[str] = []
 
     def feed() -> None:
-        assert process.stdin is not None
-        # The core may stop reading before the input ends: it failed, or a generate source has
-        # given it enough. The pipe then breaks.
+        assert process.stdin is not None and isinstance(stdin, bytes)
+        # The core stops reading before the input ends if it fails. The pipe then breaks.
         with contextlib.suppress(OSError), process.stdin:
-            if callable(stdin):
-                stdin(process.stdin)
-            else:
-                process.stdin.write(stdin)
+            process.stdin.write(stdin)
 
     def collect_stdout() -> None:
         assert process.stdout is not None
@@ -111,12 +103,12 @@ def run(args: list[str], stdin: bytes | Feed | None = None) -> CoreResult:
         with interrupts.deferred(None):
             process = subprocess.Popen(
                 command,
-                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                stdin=subprocess.PIPE if piped else subprocess.DEVNULL if stdin is None else stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 **osutil.SEPARATE_PROCESS_GROUP,
             )
-            workers = [collect_stdout, relay_stderr] + ([feed] if stdin is not None else [])
+            workers = [collect_stdout, relay_stderr] + ([feed] if piped else [])
             threads = [threading.Thread(target=worker, daemon=True) for worker in workers]
             for thread in threads:
                 thread.start()
@@ -155,16 +147,14 @@ def decrypt(pad: Path, ciphertext: bytes, *, require_offset: bool) -> CoreResult
     return run(["decrypt", str(pad), str(require_offset).lower()], ciphertext)
 
 
-def generate(pad: Path, megabytes: int, sources: list[str], *, rdseed: bool) -> CoreResult:
+def generate(
+    pad: Path, megabytes: int, sources: list[str], *, rdseed: bool, stdin: BinaryIO | None = None
+) -> CoreResult:
     """Generate a pad from the operating system's generator, XORed with `sources` (absolute paths of
-    files or devices) and, with `rdseed`, the CPU's RDSEED instruction.
-
-    The operating system's generator reaches the core through its stdin, which works on every
-    platform (Windows has no /dev/urandom).
-    """
-    return run(["generate", str(pad), str(megabytes), "-", *sources, *(["rdseed"] if rdseed else [])], _os_random)
-
-
-def _os_random(pipe: BinaryIO) -> None:
-    while True:
-        pipe.write(os.urandom(1 << 16))
+    files or devices), with `stdin` if given, and with the CPU's RDSEED instruction if `rdseed`."""
+    args = ["generate", str(pad), str(megabytes), "getrandom", *sources]
+    if stdin is not None:
+        args.append("-")
+    if rdseed:
+        args.append("rdseed")
+    return run(args, stdin)
