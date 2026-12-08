@@ -286,12 +286,15 @@ fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8
         data.next().unwrap(),
         data.next().unwrap(),
         data.next().unwrap(),
-    ]);
+    ]) as usize;
 
-    output.extend(data);
-    output.resize(length as usize, 0);
+    output.extend(data.take(length));
 
-    Some(output)
+    if output.len() == length {
+        Some(output)
+    } else {
+        None
+    }
 }
 
 pub const OFFSET_MESSAGE_FOOTER: &[u8; 8] = b"PADDYMSG";
