@@ -112,24 +112,21 @@ where
     pub fn encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
         let length = u32::try_from(data.len())
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
-        let padme = |length: u64| {
+        let padme = |length: usize| {
             let e = length.ilog2();
             let s = e.ilog2() + 1;
-            let mask = (1u64 << (e - s)) - 1;
+            let mask = (1usize << (e - s)) - 1;
             (length + mask) & !mask
         };
-        let padded_length = padme(4 + length as u64 + TAG_SIZE as u64);
-        let cells = u32::try_from(
-            (padded_length - TAG_SIZE as u64).div_ceil((CELL_SIZE - KEY_SIZE) as u64),
-        )
-        .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
+        let padded_length = padme(4 + length as usize + TAG_SIZE).min(512);
+        let cells = u32::try_from((padded_length - TAG_SIZE).div_ceil(CELL_SIZE - KEY_SIZE))
+            .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
 
         let (position, pad) = self.allocate(0, cells).ok_or_else(|| {
             format!("pad does not contain enough space to allocate {cells} cells")
         })?;
 
-        let mut encrypted = encrypt(position, pad, data);
-        encrypted.truncate(padded_length as usize);
+        let encrypted = encrypt(position, pad, data, padded_length);
 
         for cell in pad {
             *cell = [0; CELL_SIZE];
@@ -180,7 +177,7 @@ fn mac(mac_pad: &[u8; KEY_SIZE], position: u32, ciphertext: &[u8]) -> [u8; TAG_S
     tag
 }
 
-fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Vec<u8> {
+fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8], padded_length: usize) -> Vec<u8> {
     let mut output = Vec::with_capacity(pad.len() * (CELL_SIZE - KEY_SIZE) + TAG_SIZE);
 
     let mac_pad = array_ref![pad[0], 0, KEY_SIZE];
@@ -191,7 +188,8 @@ fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Vec<u8> {
         .to_le_bytes()
         .into_iter()
         .chain(data.iter().copied())
-        .chain(iter::repeat(0));
+        .chain(iter::repeat(0))
+        .take(padded_length);
 
     output.extend(data.zip(data_pad).map(|(d, s)| d ^ s));
     output.extend(mac(mac_pad, position, &output));
