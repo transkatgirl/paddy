@@ -150,8 +150,8 @@ fn main() -> ExitCode {
     }
 
     let output = match encrypt {
-        true => pad.encrypt(&input),
-        false => pad.decrypt(&input),
+        true => pad.encrypt(&input).map(|r| r.0),
+        false => pad.decrypt(&input, None),
     };
 
     match output {

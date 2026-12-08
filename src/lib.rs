@@ -85,12 +85,13 @@ where
 {
     fn allocate(&mut self, offset: u32, cells: u32) -> Option<(u32, &mut [[u8; CELL_SIZE]])> {
         let chunks = self.pad.as_mut().as_chunks_mut::<CELL_SIZE>().0;
+        let offset = offset as usize;
         let cells = cells as usize;
 
         let mut position = None;
         let mut contiguous = 0;
 
-        for (index, chunk) in chunks.iter().enumerate().skip(offset as usize) {
+        for (index, chunk) in chunks.iter().enumerate().skip(offset) {
             if index > u32::MAX as usize {
                 break;
             }
@@ -109,7 +110,18 @@ where
 
         position.map(|p| (p as u32, &mut chunks[p..p + cells]))
     }
-    pub fn encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+    fn get(&mut self, offset: u32, cells: u32) -> Option<&mut [[u8; CELL_SIZE]]> {
+        let chunks = self.pad.as_mut().as_chunks_mut::<CELL_SIZE>().0;
+        let offset = offset as usize;
+        let cells = cells as usize;
+
+        let pad = chunks.get_mut(offset..offset.checked_add(cells)?)?;
+
+        pad.iter()
+            .all(|chunk| array_ref![chunk, 0, KEY_SIZE] != &[0; KEY_SIZE])
+            .then_some(pad)
+    }
+    pub fn encrypt(&mut self, data: &[u8]) -> Result<(Vec<u8>, u32), String> {
         let length = u32::try_from(data.len())
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
         let padme = |length: usize| {
@@ -135,9 +147,9 @@ where
             *cell = [0; CELL_SIZE];
         }
 
-        Ok(encrypted)
+        Ok((encrypted, position))
     }
-    pub fn decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn decrypt(&mut self, data: &[u8], offset: Option<u32>) -> Result<Vec<u8>, String> {
         let body = data
             .len()
             .checked_sub(TAG_SIZE)
@@ -146,21 +158,33 @@ where
         let cells = u32::try_from(body.div_ceil(CELL_SIZE - KEY_SIZE))
             .map_err(|_| "input is too large".to_string())?;
 
-        let mut offset = 0;
-
-        while let Some((position, pad)) = self.allocate(offset, cells) {
-            if let Some(decrypted) = decrypt(position, pad, data) {
+        if let Some(position) = offset {
+            if let Some(pad) = self.get(position, cells)
+                && let Some(decrypted) = decrypt(position, pad, data)
+            {
                 for cell in pad {
                     *cell = [0; CELL_SIZE];
                 }
 
                 return Ok(decrypted);
             }
+        } else {
+            let mut offset = 0;
 
-            let Some(next) = position.checked_add(1) else {
-                break;
-            };
-            offset = next;
+            while let Some((position, pad)) = self.allocate(offset, cells) {
+                if let Some(decrypted) = decrypt(position, pad, data) {
+                    for cell in pad {
+                        *cell = [0; CELL_SIZE];
+                    }
+
+                    return Ok(decrypted);
+                }
+
+                let Some(next) = position.checked_add(1) else {
+                    break;
+                };
+                offset = next;
+            }
         }
 
         Err("unable to decrypt message; pad may be wrong, already used, or the message may be corrupted".to_string())
