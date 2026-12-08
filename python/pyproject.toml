@@ -1,0 +1,29 @@
+[build-system]
+requires = [
+	"setuptools>=77",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paddy"
+version = "0.1.0"
+description = "Information-theoretically secure encryption and authentication: Contact and key management wrapper"
+license = "Unlicense"
+requires-python = ">=3.12"
+dependencies = [
+	"randeval>=0.1",
+]
+
+[project.optional-dependencies]
+# RDRAND is x86-only, and the package fails to build elsewhere.
+rdrand = [
+	"rdrand>=1.5",
+]
+
+[project.scripts]
+paddy = "paddy.cli:main"
+
+[tool.setuptools]
+packages = [
+	"paddy",
+]
