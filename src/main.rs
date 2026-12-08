@@ -7,6 +7,7 @@ Limitations:
     - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
 - Decrypting without require offset has worst-case cost of O(Pad*Input)
+    - Pads > 8MiB use send offset + require offset by default
 - Broken or closed stdout will still erase pad
 
 */
