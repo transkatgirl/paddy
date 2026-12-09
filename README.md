@@ -11,7 +11,7 @@ Paddy implements [information-theoretically secure](https://en.wikipedia.org/wik
 
 Paddy consists of two parts:
 1. A minimal human-written Rust binary which implements key generation and message encryption/decryption.
-2. A Python3 wrapper which implements key and contact management through a user-friendly CLI inferface.
+2. A Python3 wrapper which implements key and contact management through a user-friendly CLI interface.
 
 You can install Paddy with the following commands:
 ```bash
