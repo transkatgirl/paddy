@@ -2,7 +2,7 @@
 
 Limitations:
 - PAD MUST BE TRULY RANDOM
-    - Do not use OS randomness as your sole randomness source; It should only be used to whiten a TRNG
+    - Do not use OS randomness or RDRAND as your sole randomness source; It should only be used to whiten a TRNG
 - DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
     - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
@@ -26,7 +26,8 @@ use std::{
 };
 
 use rand::{RngReader, rngs::SysRng};
-use rdrand::RdSeed;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use rdrand::{RdRand, RdSeed};
 
 use paddy::{CELL_SIZE, Pad, decode_offset_message, encode_offset_message};
 
@@ -35,6 +36,7 @@ enum Source {
     Path(PathBuf),
     Stdin,
     RdSeed,
+    RdRand,
     GetRandom,
 }
 
@@ -54,7 +56,12 @@ impl Source {
         Ok(match self {
             Source::Path(path) => Box::new(File::open(&path)?),
             Source::Stdin => Box::new(io::stdin()),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Source::RdSeed => Box::new(RngReader(RdSeed::new().map_err(|_| ErrorKind::NotFound)?)),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Source::RdRand => Box::new(RngReader(RdRand::new().map_err(|_| ErrorKind::NotFound)?)),
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            Source::RdSeed | Source::RdRand => return Err(ErrorKind::NotFound.into()),
             Source::GetRandom => Box::new(RngReader(SysRng)),
         })
     }
@@ -66,6 +73,7 @@ impl Display for Source {
             Self::Path(path) => f.write_str(&path.to_string_lossy()),
             Self::Stdin => f.write_str("stdin"),
             Self::RdSeed => f.write_str("rdseed"),
+            Self::RdRand => f.write_str("rdrand"),
             Self::GetRandom => f.write_str("getrandom"),
         }
     }
@@ -74,8 +82,9 @@ impl Display for Source {
 impl From<OsString> for Source {
     fn from(value: OsString) -> Self {
         match value.to_str() {
-            Some("-") | Some("stdin") => Self::Stdin,
+            Some("-" | "stdin") => Self::Stdin,
             Some("rdseed") => Self::RdSeed,
+            Some("rdrand") => Self::RdRand,
             Some("getrandom") => Self::GetRandom,
             _ => Self::Path(PathBuf::from(value)),
         }
@@ -148,9 +157,18 @@ fn generate(
             Ok::<_, io::Error>(())
         })?;
 
+        for (index, (buffer, _)) in sources.iter().enumerate() {
+            if sources[..index].iter().any(|(other, ..)| other == buffer) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "sources returned identical data",
+                ));
+            }
+        }
+
         let mut block = [0u8; BLOCK_SIZE];
 
-        for (buffer, _) in sources.iter() {
+        for (buffer, _) in &sources {
             for (p, s) in block.iter_mut().zip(buffer.iter().copied()) {
                 *p ^= s;
             }
@@ -256,49 +274,46 @@ fn main() -> ExitCode {
 
     let offset_mode = offset_mode.unwrap_or_else(|| pad.len() > 1024 * 8);
 
-    let output = match encrypt {
-        true => {
-            eprintln!(
-                "encrypting {} bytes (send_offset: {}, min_length: {:?})...",
-                input.len(),
-                offset_mode,
-                min_length,
-            );
+    let output = if encrypt {
+        eprintln!(
+            "encrypting {} bytes (send_offset: {}, min_length: {:?})...",
+            input.len(),
+            offset_mode,
+            min_length,
+        );
 
-            pad.encrypt(input, min_length).map(|mut output| {
-                if offset_mode {
-                    output.data = encode_offset_message(output.data, output.offset)
-                }
+        pad.encrypt(input, min_length).map(|mut output| {
+            if offset_mode {
+                output.data = encode_offset_message(output.data, output.offset);
+            }
 
-                output
-            })
+            output
+        })
+    } else {
+        eprintln!(
+            "decrypting {} bytes (require_offset: {})...",
+            input.len(),
+            offset_mode
+        );
+
+        let (data, offset) = decode_offset_message(input);
+
+        if offset.is_none() && offset_mode {
+            eprintln!("unable to decode message footer");
+            return ExitCode::FAILURE;
         }
-        false => {
-            eprintln!(
-                "decrypting {} bytes (require_offset: {})...",
-                input.len(),
-                offset_mode
-            );
 
-            let (data, offset) = decode_offset_message(input);
-
-            if offset.is_none() && offset_mode {
-                eprintln!("unable to decode message footer");
-                return ExitCode::FAILURE;
+        match pad.decrypt(&data, offset) {
+            Ok(output) => Ok(output),
+            Err(error)
+                if offset.is_some()
+                    && !offset_mode
+                    && error
+                        == "unable to decrypt message; pad may be wrong, already used, or the message may be corrupted" =>
+            {
+                pad.decrypt(data, None)
             }
-
-            match pad.decrypt(&data, offset) {
-                Ok(output) => Ok(output),
-                Err(error)
-                    if offset.is_some()
-                        && !offset_mode
-                        && error
-                            == "unable to decrypt message; pad may be wrong, already used, or the message may be corrupted" =>
-                {
-                    pad.decrypt(data, None)
-                }
-                Err(error) => Err(error),
-            }
+            Err(error) => Err(error),
         }
     };
 
@@ -307,7 +322,7 @@ fn main() -> ExitCode {
             if let Err(error) = pad.sync() {
                 eprintln!("error syncing pad: {error}");
                 return ExitCode::FAILURE;
-            };
+            }
 
             if encrypt {
                 eprintln!(
@@ -330,7 +345,7 @@ fn main() -> ExitCode {
 
             let mut stdout = io::stdout().lock();
 
-            if let Err(error) = stdout.write_all(&output.data).and_then(|_| stdout.flush()) {
+            if let Err(error) = stdout.write_all(&output.data).and_then(|()| stdout.flush()) {
                 eprintln!("failed to write to stdout: {error}");
                 return ExitCode::FAILURE;
             }
@@ -338,7 +353,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{}", error);
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
     }

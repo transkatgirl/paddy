@@ -11,8 +11,10 @@ ctutils  = "0.4.9"
 memmap2  = "0.9.12"
 polyval  = "0.7.3"
 
-rdrand = "0.9.0"
 rand = { version = "0.10.5", default-features = false, features = [
 	"std",
 	"sys_rng",
 ] }
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+rdrand = "0.9.0" # aarch64 implementation is broken, and it's uncommon for ARM devices to implement RNDR/RNDRRS anyways
