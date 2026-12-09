@@ -91,7 +91,11 @@ impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
             .get_mut(offset as usize..offset.checked_add(cells)? as usize)?;
 
         pad.iter()
-            .all(|chunk| array_ref![chunk, 0, KEY_SIZE] != &[0; KEY_SIZE])
+            .all(|chunk| {
+                array_ref![chunk, 0, KEY_SIZE]
+                    .ct_ne(&[0; KEY_SIZE])
+                    .to_bool()
+            })
             .then_some(pad)
     }
     pub fn encrypt(
