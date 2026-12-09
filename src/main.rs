@@ -6,7 +6,7 @@ Limitations:
 - DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
     - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
-- Decrypting without require offset has worst-case cost of O(Pad*Input)
+- Decrypting without require_offset has worst-case cost of O(Pad*Input)
     - Pads > 8MiB use encode_offset + require_offset by default
 - Broken or closed stdout will still erase pad
 
