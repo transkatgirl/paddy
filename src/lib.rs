@@ -1,5 +1,6 @@
 use std::{
-    fs::{File, OpenOptions, TryLockError},
+    array,
+    fs::{File, OpenOptions},
     io::{self},
     iter,
     path::Path,
@@ -15,10 +16,7 @@ pub const TAG_SIZE: usize = polyval::BLOCK_SIZE;
 pub const KEY_SIZE: usize = polyval::KEY_SIZE + TAG_SIZE;
 pub const DATA_SIZE: usize = CELL_SIZE - KEY_SIZE;
 
-pub struct Pad<T, H>
-where
-    T: AsMut<[u8]> + AsRef<[u8]>,
-{
+pub struct Pad<T: AsMut<[u8]> + AsRef<[u8]>, H> {
     pub pad: T,
     pub handle: H,
 }
@@ -27,26 +25,9 @@ impl Pad<MmapMut, File> {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .append(false)
-            .create(false)
-            .open(path)?;
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
 
-        file.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("file is locked by another process: {}", path.display()),
-            ),
-            TryLockError::Error(e) => io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to acquire exclusive lock on {}: {e}",
-                    path.display()
-                ),
-            ),
-        })?;
+        file.try_lock().map_err(io::Error::from)?;
 
         Ok(Self {
             pad: unsafe { MmapMut::map_mut(&file)? },
@@ -59,22 +40,13 @@ impl Pad<MmapMut, File> {
     }
 }
 
-impl<T> From<T> for Pad<T, ()>
-where
-    T: AsMut<[u8]> + AsRef<[u8]>,
-{
-    fn from(value: T) -> Self {
-        Self {
-            pad: value,
-            handle: (),
-        }
+impl<T: AsMut<[u8]> + AsRef<[u8]>> From<T> for Pad<T, ()> {
+    fn from(pad: T) -> Self {
+        Self { pad, handle: () }
     }
 }
 
-impl<T, H> Pad<T, H>
-where
-    T: AsMut<[u8]> + AsRef<[u8]>,
-{
+impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
     fn cells(&self) -> &[[u8; CELL_SIZE]] {
         self.pad.as_ref().as_chunks::<CELL_SIZE>().0
     }
@@ -92,7 +64,6 @@ where
         let offset = offset as usize;
         let cells = cells as usize;
 
-        let mut position = None;
         let mut contiguous = 0;
 
         for (index, chunk) in chunks.iter().enumerate().skip(offset) {
@@ -100,29 +71,24 @@ where
                 break;
             }
 
-            if array_ref![chunk, 0, KEY_SIZE]
-                .ct_eq(&[0; KEY_SIZE])
-                .to_bool()
-            {
-                contiguous = 0;
+            contiguous = if chunk[..KEY_SIZE].ct_eq(&[0; KEY_SIZE]).to_bool() {
+                0
             } else {
-                contiguous += 1;
-            }
+                contiguous + 1
+            };
 
             if contiguous == cells {
-                position = Some(index + 1 - contiguous);
-                break;
+                let position = index + 1 - cells;
+                return Some((position as u32, &mut chunks[position..position + cells]));
             }
         }
 
-        position.map(|p| (p as u32, &mut chunks[p..p + cells]))
+        None
     }
     fn get(&mut self, offset: u32, cells: u32) -> Option<&mut [[u8; CELL_SIZE]]> {
-        let chunks = self.cells_mut();
-        let offset = offset as usize;
-        let cells = cells as usize;
-
-        let pad = chunks.get_mut(offset..offset.checked_add(cells)?)?;
+        let pad = self
+            .cells_mut()
+            .get_mut(offset as usize..offset.checked_add(cells)? as usize)?;
 
         pad.iter()
             .all(|chunk| array_ref![chunk, 0, KEY_SIZE] != &[0; KEY_SIZE])
@@ -162,15 +128,7 @@ where
 
         let encrypted = encrypt(position, pad, data, padded_length);
 
-        for cell in pad {
-            *cell = [0; CELL_SIZE];
-        }
-
-        Ok(PadOperationOutput {
-            offset: position,
-            cells,
-            data: encrypted,
-        })
+        Ok(spend(position, pad, encrypted))
     }
     pub fn decrypt(
         &mut self,
@@ -179,45 +137,26 @@ where
     ) -> Result<PadOperationOutput, String> {
         let data = data.as_ref();
 
-        let body = data
+        let cells = data
             .len()
             .checked_sub(TAG_SIZE)
             .filter(|body| *body > 4)
-            .ok_or_else(|| "input length is invalid".to_string())?;
-        let cells = u32::try_from(body.div_ceil(DATA_SIZE))
-            .map_err(|_| "input is too large".to_string())?;
-        if cells > self.len() {
-            return Err("input is too large".to_string());
-        }
+            .and_then(|body| u32::try_from(body.div_ceil(DATA_SIZE)).ok())
+            .filter(|cells| *cells <= self.len())
+            .ok_or("input length is invalid")?;
 
         if let Some(position) = offset {
             if let Some(pad) = self.get(position, cells)
                 && let Some(decrypted) = decrypt(position, pad, data)
             {
-                for cell in pad {
-                    *cell = [0; CELL_SIZE];
-                }
-
-                return Ok(PadOperationOutput {
-                    offset: position,
-                    cells,
-                    data: decrypted,
-                });
+                return Ok(spend(position, pad, decrypted));
             }
         } else {
             let mut offset = 0;
 
             while let Some((position, pad)) = self.allocate(offset, cells) {
                 if let Some(decrypted) = decrypt(position, pad, data) {
-                    for cell in pad {
-                        *cell = [0; CELL_SIZE];
-                    }
-
-                    return Ok(PadOperationOutput {
-                        offset: position,
-                        cells,
-                        data: decrypted,
-                    });
+                    return Ok(spend(position, pad, decrypted));
                 }
 
                 let Some(next) = position.checked_add(1) else {
@@ -237,23 +176,28 @@ pub struct PadOperationOutput {
     pub data: Vec<u8>,
 }
 
-fn mac(mac_pad: &[u8; KEY_SIZE], position: u32, ciphertext: &[u8]) -> [u8; TAG_SIZE] {
-    let mut hash = Polyval::new(array_ref![mac_pad, 0, polyval::KEY_SIZE].into());
+fn spend(offset: u32, pad: &mut [[u8; CELL_SIZE]], data: Vec<u8>) -> PadOperationOutput {
+    pad.fill([0; CELL_SIZE]);
+
+    PadOperationOutput {
+        offset,
+        cells: pad.len() as u32,
+        data,
+    }
+}
+
+fn mac(cell: &[u8; CELL_SIZE], position: u32, ciphertext: &[u8]) -> [u8; TAG_SIZE] {
+    let mut hash = Polyval::new(array_ref![cell, 0, polyval::KEY_SIZE].into());
     hash.update_padded(&position.to_le_bytes());
     hash.update_padded(ciphertext);
     hash.update_padded(&(ciphertext.len() as u64).to_le_bytes());
 
-    let mut tag: [u8; TAG_SIZE] = hash.finalize().into();
-    let mask = array_ref![mac_pad, polyval::KEY_SIZE, TAG_SIZE];
-    tag.iter_mut().zip(mask).for_each(|(t, m)| *t ^= m);
-
-    tag
+    let tag: [u8; TAG_SIZE] = hash.finalize().into();
+    array::from_fn(|i| tag[i] ^ cell[polyval::KEY_SIZE + i])
 }
 
 fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8], padded_length: usize) -> Vec<u8> {
     let mut output = Vec::with_capacity(pad.len() * DATA_SIZE + TAG_SIZE);
-
-    let mac_pad = array_ref![pad[0], 0, KEY_SIZE];
     let data_pad = pad.iter().flat_map(|cell| &cell[KEY_SIZE..]).copied();
 
     let data = u32::try_from(data.len())
@@ -265,40 +209,28 @@ fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8], padded_length: u
         .take(padded_length);
 
     output.extend(data.zip(data_pad).map(|(d, s)| d ^ s));
-    output.extend(mac(mac_pad, position, &output));
+    output.extend(mac(&pad[0], position, &output));
 
     output
 }
 
 fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8>> {
-    let mac_pad = array_ref![pad[0], 0, KEY_SIZE];
-    let data_pad = pad.iter().flat_map(|cell| &cell[KEY_SIZE..]).copied();
+    let (data, tag) = data.split_last_chunk::<TAG_SIZE>().unwrap();
 
-    let (data, tag) = data.split_at(data.len() - TAG_SIZE);
-    let tag = tag.as_array::<TAG_SIZE>().unwrap();
-
-    if mac(mac_pad, position, data).ct_ne(tag).to_bool() {
+    if mac(&pad[0], position, data).ct_ne(tag).to_bool() {
         return None;
     }
 
     let mut output = Vec::with_capacity(data.len());
 
-    let mut data = data.iter().copied().zip(data_pad).map(|(d, s)| d ^ s);
+    let data_pad = pad.iter().flat_map(|cell| &cell[KEY_SIZE..]);
+    let mut data = data.iter().zip(data_pad).map(|(d, s)| d ^ s);
 
-    let length = u32::from_le_bytes([
-        data.next().unwrap(),
-        data.next().unwrap(),
-        data.next().unwrap(),
-        data.next().unwrap(),
-    ]) as usize;
+    let length = u32::from_le_bytes(array::from_fn(|_| data.next().unwrap())) as usize;
 
     output.extend(data.take(length));
 
-    if output.len() == length {
-        Some(output)
-    } else {
-        None
-    }
+    (output.len() == length).then_some(output)
 }
 
 pub const OFFSET_MESSAGE_FOOTER: &[u8; 8] = b"PADDYMSG";

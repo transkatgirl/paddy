@@ -24,7 +24,7 @@ use std::{
     env,
     ffi::OsString,
     fmt::{self, Display, Formatter},
-    fs::{File, OpenOptions, TryLockError},
+    fs::{File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -48,16 +48,14 @@ enum Source {
 }
 
 impl Source {
-    fn canonicalize(&self) -> io::Result<Self> {
-        let mut output = self.clone();
-
-        if let Self::Path(path) = &mut output {
+    fn canonicalize(mut self) -> io::Result<Self> {
+        if let Self::Path(path) = &mut self {
             *path = path
                 .canonicalize()
                 .or_else(|_| std::path::absolute(&path))?;
         }
 
-        Ok(output)
+        Ok(self)
     }
     fn into_reader(self) -> io::Result<Box<dyn Read + Send>> {
         Ok(match self {
@@ -113,7 +111,7 @@ fn generate(
         let mut item_set = HashSet::with_capacity(sources.len());
 
         for source in sources.map(Source::from) {
-            let canonicalized = source.canonicalize()?;
+            let canonicalized = source.clone().canonicalize()?;
 
             if item_set.insert(canonicalized.clone()) {
                 eprintln!("source: {canonicalized}");
@@ -127,25 +125,9 @@ fn generate(
 
     eprintln!("pad: {}", path.to_string_lossy());
 
-    let mut file = OpenOptions::new()
-        .read(false)
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
 
-    file.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("file is locked by another process: {}", path.display()),
-        ),
-        TryLockError::Error(e) => io::Error::new(
-            e.kind(),
-            format!(
-                "failed to acquire exclusive lock on {}: {e}",
-                path.display()
-            ),
-        ),
-    })?;
+    file.try_lock().map_err(io::Error::from)?;
 
     for i in 0..(megabytes.saturating_mul(16)) {
         if i % 16 == 0 {
@@ -158,11 +140,7 @@ fn generate(
                 .map(|source| s.spawn(|| source.1.read_exact(&mut source.0)))
                 .collect::<Vec<_>>();
 
-            for handle in handles {
-                handle.join().unwrap()?;
-            }
-
-            Ok::<_, io::Error>(())
+            handles.into_iter().try_for_each(|h| h.join().unwrap())
         })?;
 
         for (index, (buffer, _)) in sources.iter().enumerate() {
@@ -184,17 +162,13 @@ fn generate(
         let mut block = [0u8; BLOCK_SIZE];
 
         for (buffer, _) in &sources {
-            for (p, s) in block.iter_mut().zip(buffer.iter().copied()) {
-                *p ^= s;
-            }
+            block.iter_mut().zip(buffer).for_each(|(p, s)| *p ^= s);
         }
 
         file.write_all(&block)?;
     }
 
-    file.sync_data()?;
-
-    Ok(())
+    file.sync_data()
 }
 
 fn usage() -> ExitCode {
@@ -321,10 +295,7 @@ fn main() -> ExitCode {
         match pad.decrypt(&data, offset) {
             Ok(output) => Ok(output),
             Err(error)
-                if offset.is_some()
-                    && !offset_mode
-                    && error
-                        == "unable to decrypt message; pad may be wrong, already used, or the message may be corrupted" =>
+                if offset.is_some() && !offset_mode && error != "input length is invalid" =>
             {
                 pad.decrypt(data, None)
             }
