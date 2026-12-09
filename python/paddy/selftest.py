@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from randeval import RandomSequence
+from randeval.tests_statistical import full_battery
 
 from . import armor
 from .store import CELL_SIZE, MAC_KEY_SIZE, key_lock
@@ -148,8 +150,6 @@ class CellSampler:
 
 
 def run_battery(sample: bytes, progress: Callable[[int, int], None] | None = None) -> list[Outcome]:
-    from randeval.tests_statistical import full_battery
-
     battery = full_battery()
     order = sorted(
         range(len(battery)),
@@ -194,8 +194,6 @@ _sequence = None
 
 def _init_worker(sample: bytes) -> None:
     global _sequence
-    from randeval import RandomSequence
-
     # Ctrl-C at the terminal reaches the workers too; the parent stops them (see run_battery).
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     warnings.simplefilter("ignore")
@@ -203,8 +201,6 @@ def _init_worker(sample: bytes) -> None:
 
 
 def _run_test(index: int) -> tuple[int, Outcome]:
-    from randeval.tests_statistical import full_battery
-
     test = full_battery()[index]
     try:
         result = _sequence.test(test)

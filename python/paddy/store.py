@@ -2,6 +2,7 @@
 
 Layout (rooted at ~/paddy, or $PADDY_HOME if set):
 
+    CACHEDIR.TAG              asks backup software to leave all of this out (see tag_home)
     <username>/card.json      optional contact card fields
     <username>/offsets.json   {"send": {keyname: next offset}, "recv": {keyname: next offset}}
     <username>/.lock          locked while offsets.json is read, changed and written
@@ -53,9 +54,39 @@ _NAME_RE = re.compile(r"[a-z0-9]+")
 PRIVATE_FILE = 0o600
 PRIVATE_DIR = 0o700
 
+# A cache directory tag (https://bford.info/cachedir/). Backup software that honors it leaves out
+# the directory it is in: borg, restic and GNU tar do with --exclude-caches.
+CACHEDIR_TAG = "CACHEDIR.TAG"
+_CACHEDIR_TAG_TEXT = b"""\
+Signature: 8a477f597d28d172789f06886806bc55
+# This file was created by Paddy, which keeps one-time pads in this directory.
+# It asks backup software to leave the directory out: restoring a key from a
+# backup brings back pad that has already been used, and using pad twice
+# breaks the encryption. For information about cache directory tags, see
+# https://bford.info/cachedir/
+"""
+
 
 def home() -> Path:
     return Path(os.environ.get("PADDY_HOME") or Path.home() / "paddy").expanduser()
+
+
+def make_home() -> Path:
+    """Create the data directory unless there is one, and tag it (see tag_home)."""
+    root = home()
+    created = make_private_dirs(root)
+    # A directory that PADDY_HOME names, but that was there already, may hold more than Paddy's
+    # data, which the tag would leave out of backups too.
+    if created or not os.environ.get("PADDY_HOME"):
+        tag_home(root)
+    return root
+
+
+def tag_home(root: Path) -> None:
+    """Ask backup software to leave out the data directory, unless it has been asked already."""
+    if not (root / CACHEDIR_TAG).exists():
+        with atomic_file(root / CACHEDIR_TAG) as file:
+            file.write(_CACHEDIR_TAG_TEXT)
 
 
 def is_valid_name(value: str) -> bool:
@@ -102,17 +133,19 @@ def parse_card(data: object) -> dict[str, str]:
     return ordered
 
 
-def make_private_dirs(path: Path) -> None:
+def make_private_dirs(path: Path) -> bool:
     """Create a private directory unless there is one, and any parents it lacks (which are created
-    as mkdir -p would)."""
+    as mkdir -p would). Returns whether it created the directory."""
     if path.is_dir():
-        return
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         oschmod.mkdir(path, PRIVATE_DIR)
     except FileExistsError:
         if not path.is_dir():
             raise
+        return False
+    return True
 
 
 def _create_temporary[T](
@@ -127,6 +160,14 @@ def _create_temporary[T](
         except FileExistsError:
             continue
     raise FileExistsError(errno.EEXIST, "no unused temporary name", str(directory))
+
+
+def create_unique_file(directory: Path, prefix: str, suffix: str) -> tuple[BinaryIO, Path]:
+    """Create a new file that only its owner can access under an unused random name in
+    `directory`, and open it for writing."""
+    return _create_temporary(
+        directory, prefix, suffix, lambda name: oschmod.open_new(name, "xb", PRIVATE_FILE)
+    )
 
 
 def move_new_file(source: Path, destination: Path) -> None:
@@ -153,9 +194,7 @@ def atomic_file(
     replaced; PaddyError is raised instead.
     """
     try:
-        file, tmp = _create_temporary(
-            path.parent, f".{path.name}.", ".tmp", lambda name: oschmod.open_new(name, "xb", PRIVATE_FILE)
-        )
+        file, tmp = create_unique_file(path.parent, f".{path.name}.", ".tmp")
     except OSError as error:
         raise PaddyError(f"cannot write to {path}: {error.strerror}") from None
     try:
@@ -291,7 +330,7 @@ class Contact:
         return self
 
     def create(self, card: dict[str, str]) -> None:
-        make_private_dirs(home())
+        make_home()
         try:
             oschmod.mkdir(self.path, PRIVATE_DIR)
         except FileExistsError:
@@ -359,11 +398,13 @@ class Contact:
         """Claim the path for a new key, which must not already exist.
 
         Creates the key's directory, and forgets any usage still recorded under its name from
-        an earlier key, which would otherwise be attributed to the new one.
+        an earlier key, which would otherwise be attributed to the new one. Also tags the data
+        directory, in case it was made before Paddy tagged it (see make_home).
         """
         path = self.key_path(kind, keyname)
         if path.exists():
             raise PaddyError(f"{self.username} already has a {KIND_LABELS[kind]} key named {keyname}")
+        make_home()
         with contextlib.suppress(FileExistsError):
             oschmod.mkdir(path.parent, PRIVATE_DIR)
         self._forget_usage(kind, keyname)

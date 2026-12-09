@@ -13,6 +13,11 @@ requires-python = ">=3.12"
 dependencies = [
 	"filelock>=3.30",
 	"oschmod>=0.7",
+]
+
+[project.optional-dependencies]
+selftest = [
+	"numpy>=1.26",
 	"randeval>=0.1",
 ]
 

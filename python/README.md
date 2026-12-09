@@ -71,9 +71,13 @@ later for the wrapper. It runs on Unix and Windows. From the root of the
 repository:
 
 ```sh
-cargo install --path .    # the core, into ~/.cargo/bin
-pip install -e python/    # the wrapper, with randeval for `paddy selftest`
+cargo install --path .                # the core, into ~/.cargo/bin
+pip install -e 'python/[selftest]'    # the wrapper, with randeval for `paddy selftest`
 ```
+
+The `selftest` extra installs randeval, and NumPy and SciPy with it, which only
+[`paddy selftest`](#testing-keys) needs. Leave it out (`pip install -e python/`)
+if you won't test keys.
 
 Both programs are called `paddy`. The wrapper doesn't look for the core on
 your `PATH` under that name, but in these places, in order:
@@ -149,6 +153,7 @@ defaults to 8 MiB, and goes up to about 4 TiB (`4194303M`).
 environment variable names:
 
 ```text
+~/paddy/CACHEDIR.TAG              asks backup software to leave ~/paddy out
 ~/paddy/<username>/card.json      the contact's card
 ~/paddy/<username>/offsets.json   how far each key has been used, for `paddy keys`
 ~/paddy/<username>/send/<key>     sending keys
@@ -171,8 +176,12 @@ paddy decrypt alice:k1 report.enc -o report.pdf
 
 Both commands read standard input and write standard output by default, and
 report on standard error which part of the key they used. `encrypt` won't
-write binary to a terminal. With `-o`, a file that is already there is
-replaced, but only once the result is complete.
+write binary to a terminal. `decrypt` shows a terminal only text: UTF-8, with
+no control characters but tabs and line breaks. Anything else would be garbled
+on the screen, so it is saved to a new file in the current directory instead,
+such as `paddy-decrypted-3f9a1c0b2d4e.bin`, and `decrypt` says which. With
+`-o`, a file that is already there is replaced, but only once the result is
+complete.
 
 `encrypt` takes the first unused stretch of the key that is long enough,
 erases it from the key file, and then writes the message. `decrypt` finds
@@ -183,7 +192,8 @@ the data. So:
 
 - **A message can be decrypted once.** Keep the output. The pad is erased
   before the data is written, so data that can't be written is lost. Paddy
-  makes sure that it can create the output file before it starts.
+  makes sure before it starts that it can create the output file or, on a
+  terminal, a file to save data that isn't text in.
 - **The sender can't decrypt their own message.** Keep what you encrypted if
   you will need it.
 - **Messages can be decrypted in any order.** Messages that arrive in the
@@ -312,7 +322,8 @@ two commands differ in more than syntax:
 ### Testing keys
 
 `paddy selftest` runs randeval's statistical test battery on a key, which
-includes tests from NIST SP 800-22, Dieharder and NIST SP 800-90B:
+includes tests from NIST SP 800-22, Dieharder and NIST SP 800-90B. It needs the
+wrapper's `selftest` extra (see [Installing](#installing)).
 
 ```sh
 paddy selftest bob:k1                   # bob's sending and receiving keys named k1
@@ -383,9 +394,41 @@ key from a new key:
 - **Restoring `~/paddy` from a backup does the same** to every sending key
   that was used after the backup was made. `~/paddy` is in your home
   directory, which backup software copies unless it is told not to. Tell it
-  not to.
+  not to: see [Keep keys out of backups](#keep-keys-out-of-backups).
 - **An old copy of a receiving key decrypts old messages again**, so copies of
   messages that were already received are accepted as if they were new.
+
+### Keep keys out of backups
+
+Paddy asks backup software to leave `~/paddy` out with a
+[cache directory tag](https://bford.info/cachedir/): a file in it named
+`CACHEDIR.TAG`. Paddy makes the tag when it creates `~/paddy`, and adds one to
+a `~/paddy` that lacks it whenever it adds a contact or stores a key. But not
+all backup software looks for the tag, and some looks only when told to:
+
+- **borg, restic and GNU tar** leave a tagged directory out when given
+  `--exclude-caches`. Add it to whatever runs your backups.
+- **Time Machine**, on macOS, ignores the tag. Exclude `~/paddy` with:
+
+  ```sh
+  tmutil addexclusion ~/paddy
+  tmutil isexcluded ~/paddy    # to check
+  ```
+
+  The exclusion is kept on the directory, so it stays if the directory is
+  moved, and is lost if it is deleted and created again.
+- **Other software** has to be told in its own settings to exclude `~/paddy`.
+
+Excluding `~/paddy` doesn't remove it from backups that were made before. Treat
+those as you would [any drive that has held a key](#keep-drives-physically-safe-even-after-deletion).
+
+A directory that `PADDY_HOME` names is tagged only if Paddy creates it, as one
+that was already there may hold other files, which the tag would leave out too.
+If everything in it should be left out, tag it yourself:
+
+```sh
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$PADDY_HOME/CACHEDIR.TAG"
+```
 
 ### Keep drives physically safe, even after deletion
 

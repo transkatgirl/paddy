@@ -13,7 +13,7 @@ Paddy consists of two parts:
 You can install Paddy with the following commands:
 ```bash
 cargo install --path .
-pip install -e python/
+pip install -e 'python/[selftest]'
 ```
 
 After installing, read the [wrapper's README](./python/README.md).

@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -34,6 +34,7 @@ from .store import (
     Contact,
     atomic_file,
     copy_key,
+    create_unique_file,
     format_size,
     is_valid_name,
     move_new_file,
@@ -195,6 +196,66 @@ def output_to(path: str | None) -> Iterator[BinaryIO]:
         raise PaddyError(f"{destination} is a directory")
     with atomic_file(destination) as file:
         yield file
+
+
+# Characters that a terminal acts on rather than shows: the C0 controls but tab and line breaks, DEL,
+# and the C1 controls.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def is_text(data: bytes) -> bool:
+    """Whether a terminal shows `data` as it is: UTF-8, with no control characters but tabs and line
+    breaks."""
+    try:
+        return _CONTROL_CHARACTERS.search(data.decode("utf-8")) is None
+    except UnicodeDecodeError:
+        return False
+
+
+@contextlib.contextmanager
+def data_output(path: str | None) -> Iterator[Callable[[bytes], object]]:
+    """Where `decrypt` writes the data, all of it in one call: as output_to, except that a terminal
+    is only shown text.
+
+    Anything else would be garbled on the screen, and lost for good, as its pad is erased before it
+    is written. So it is saved to a new file in the current directory instead. Like output_to's
+    files, that file is created before any work is done, and it is removed again if the data turns
+    out to be text.
+    """
+    if path not in (None, "-") or not sys.stdout.isatty():
+        with output_to(path) as output:
+            yield output.write
+        return
+
+    try:
+        file, saved_as = create_unique_file(Path(), "paddy-decrypted-", ".bin")
+    except OSError as error:
+        raise PaddyError(
+            "cannot create a file in the current directory to save the data in, in case it isn't text "
+            f"({error.strerror or error}); give an output file with -o"
+        ) from None
+    saved = False
+
+    def write(data: bytes) -> None:
+        nonlocal saved
+        if is_text(data):
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+        saved = True
+
+    try:
+        with file:
+            yield write
+    finally:
+        # Closed first, as Windows can't delete an open file.
+        if not saved:
+            os.unlink(saved_as)
+    if saved:
+        warn(f"the data isn't text, so it was saved to {saved_as} instead of being shown")
 
 
 @dataclass
@@ -714,7 +775,13 @@ VERDICT_NOTES = {
 
 def cmd_selftest(args: argparse.Namespace) -> int:
     targets = selftest_targets(args.target)
-    from . import selftest  # numpy, scipy and randeval are slow to import
+    try:
+        from . import selftest  # numpy, scipy and randeval are slow to import
+    except ModuleNotFoundError as error:
+        raise PaddyError(
+            f"selftest needs {error.name}, which isn't installed; install the wrapper with its selftest "
+            "extra: pip install -e 'python/[selftest]', from the repository"
+        ) from None
 
     exit_code = 0
     for index, (label, path, armored) in enumerate(targets):
@@ -793,14 +860,14 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
 
     result = None
     try:
-        with output_to(args.output) as output:
+        with data_output(args.output) as write:
             ciphertext = read_input(args.input)
             if armor.contains_armor(ciphertext):
                 ciphertext = armor.decode_bytes(ciphertext, armor.MESSAGE)
             # The core erases the pad before it writes the data, and this process writes it out after.
             interrupts.hold("decrypting: finishing first, as the pad is being erased and stopping now would lose the data")
             result = core.decrypt(key.path, ciphertext, require_offset=args.require_offset)
-            output.write(result.stdout)
+            write(result.stdout)
     finally:
         record_usage(key, "recv", result)
     return 0
