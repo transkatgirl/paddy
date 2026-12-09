@@ -126,11 +126,11 @@ fn generate(
 
         for source in sources.map(Source::from) {
             let canonicalized = source.clone().canonicalize()?;
-            prng_only &= canonicalized.is_likely_prng();
 
             if item_set.insert(canonicalized.clone()) {
                 eprintln!("source: {canonicalized}");
 
+                prng_only &= canonicalized.is_likely_prng();
                 items.push(([0u8; BLOCK_SIZE], source.into_reader()?));
             }
         }
