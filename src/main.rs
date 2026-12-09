@@ -17,7 +17,7 @@ use std::{
     env,
     ffi::OsString,
     fmt::{self, Display, Formatter},
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -25,7 +25,6 @@ use std::{
     thread,
 };
 
-use fs4::{FileExt, TryLockError};
 use rand::{RngReader, rngs::SysRng};
 use rdrand::RdSeed;
 
@@ -117,21 +116,19 @@ fn generate(
         .create_new(true)
         .open(path)?;
 
-    if let Err(error) = FileExt::try_lock(&file) {
-        return Err(match error {
-            TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("file is locked by another process: {}", path.display()),
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("file is locked by another process: {}", path.display()),
+        ),
+        TryLockError::Error(e) => io::Error::new(
+            e.kind(),
+            format!(
+                "failed to acquire exclusive lock on {}: {e}",
+                path.display()
             ),
-            TryLockError::Error(e) => io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to acquire exclusive lock on {}: {e}",
-                    path.display()
-                ),
-            ),
-        });
-    }
+        ),
+    })?;
 
     for i in 0..(megabytes.saturating_mul(16)) {
         if i % 16 == 0 {
@@ -167,10 +164,15 @@ fn generate(
     Ok(())
 }
 
-const USAGE: &str = "usage:
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage:
     paddy encrypt <pad file> (send offset?) (minimum length)
     paddy decrypt <pad file> (require offset?)
-    paddy generate <pad file> <megabytes> <sources ...>";
+    paddy generate <pad file> <megabytes> <sources ...>"
+    );
+    ExitCode::from(2)
+}
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -178,28 +180,25 @@ fn main() -> ExitCode {
     let mode = args.next().and_then(|a| a.into_string().ok());
 
     let Some(path) = args.next() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return usage();
     };
 
     let encrypt = match mode.as_deref() {
         Some("generate") => {
-            let Some(cells) = args
+            let Some(megabytes) = args
                 .next()
                 .and_then(|a| a.into_string().ok())
                 .and_then(|a| a.parse::<NonZeroU32>().ok())
                 .map(u32::from)
             else {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
+                return usage();
             };
 
             if args.len() < 1 {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
+                return usage();
             }
 
-            return if let Err(error) = generate(path, args, cells) {
+            return if let Err(error) = generate(path, args, megabytes) {
                 eprintln!("I/O error: {error}");
                 ExitCode::FAILURE
             } else {
@@ -208,10 +207,7 @@ fn main() -> ExitCode {
         }
         Some("encrypt") => true,
         Some("decrypt") => false,
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return usage(),
     };
 
     let offset_mode = match args
@@ -220,10 +216,7 @@ fn main() -> ExitCode {
     {
         Some(Some(a)) => Some(a),
         None => None,
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return usage(),
     };
 
     let min_length = if encrypt {
@@ -235,18 +228,14 @@ fn main() -> ExitCode {
         }) {
             Some(Some(a)) => Some(a),
             None => None,
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
+            _ => return usage(),
         }
     } else {
         None
     };
 
     if args.len() > 0 {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return usage();
     }
 
     eprintln!("pad: {}", path.to_string_lossy());

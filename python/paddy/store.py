@@ -233,7 +233,7 @@ def key_lock(file: BinaryIO, path: Path) -> Iterator[None]:
     """Lock a key against the core, which locks it while it uses the pad, failing if it is busy.
 
     The lock is exclusive even to read the key, as filelock has no shared locks. On POSIX it is the
-    core's (fs4's) own: flock over the whole file. On Windows, filelock locks the first byte, which
+    core's own: flock over the whole file. On Windows, filelock locks the first byte, which
     the core's lock over the whole file overlaps, so the two exclude each other all the same.
     """
     if not lock_descriptor(file.fileno(), blocking=False):

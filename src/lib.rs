@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     io::{self},
     iter,
     path::Path,
@@ -7,13 +7,13 @@ use std::{
 
 use arrayref::array_ref;
 use ctutils::CtEq;
-use fs4::{FileExt, TryLockError};
 use memmap2::MmapMut;
 use polyval::{Polyval, universal_hash::UniversalHash};
 
 pub const CELL_SIZE: usize = 1024;
 pub const TAG_SIZE: usize = polyval::BLOCK_SIZE;
 pub const KEY_SIZE: usize = polyval::KEY_SIZE + TAG_SIZE;
+pub const DATA_SIZE: usize = CELL_SIZE - KEY_SIZE;
 
 pub struct Pad<T, H>
 where
@@ -34,21 +34,19 @@ impl Pad<MmapMut, File> {
             .create(false)
             .open(path)?;
 
-        if let Err(error) = FileExt::try_lock(&file) {
-            return Err(match error {
-                TryLockError::WouldBlock => io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("file is locked by another process: {}", path.display()),
+        file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("file is locked by another process: {}", path.display()),
+            ),
+            TryLockError::Error(e) => io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to acquire exclusive lock on {}: {e}",
+                    path.display()
                 ),
-                TryLockError::Error(e) => io::Error::new(
-                    e.kind(),
-                    format!(
-                        "failed to acquire exclusive lock on {}: {e}",
-                        path.display()
-                    ),
-                ),
-            });
-        }
+            ),
+        })?;
 
         Ok(Self {
             pad: unsafe { MmapMut::map_mut(&file)? },
@@ -61,17 +59,11 @@ impl Pad<MmapMut, File> {
     }
 }
 
-impl From<Vec<u8>> for Pad<Vec<u8>, ()> {
-    fn from(value: Vec<u8>) -> Self {
-        Self {
-            pad: value,
-            handle: (),
-        }
-    }
-}
-
-impl<'a> From<&'a mut [u8]> for Pad<&'a mut [u8], ()> {
-    fn from(value: &'a mut [u8]) -> Self {
+impl<T> From<T> for Pad<T, ()>
+where
+    T: AsMut<[u8]> + AsRef<[u8]>,
+{
+    fn from(value: T) -> Self {
         Self {
             pad: value,
             handle: (),
@@ -83,19 +75,20 @@ impl<T, H> Pad<T, H>
 where
     T: AsMut<[u8]> + AsRef<[u8]>,
 {
+    fn cells(&self) -> &[[u8; CELL_SIZE]] {
+        self.pad.as_ref().as_chunks::<CELL_SIZE>().0
+    }
+    fn cells_mut(&mut self) -> &mut [[u8; CELL_SIZE]] {
+        self.pad.as_mut().as_chunks_mut::<CELL_SIZE>().0
+    }
     pub fn len(&self) -> u32 {
-        self.pad
-            .as_ref()
-            .as_chunks::<CELL_SIZE>()
-            .0
-            .len()
-            .min(u32::MAX as usize) as u32
+        self.cells().len().min(u32::MAX as usize) as u32
     }
     pub fn is_empty(&self) -> bool {
-        self.pad.as_ref().as_chunks::<CELL_SIZE>().0.is_empty()
+        self.cells().is_empty()
     }
     fn allocate(&mut self, offset: u32, cells: u32) -> Option<(u32, &mut [[u8; CELL_SIZE]])> {
-        let chunks = self.pad.as_mut().as_chunks_mut::<CELL_SIZE>().0;
+        let chunks = self.cells_mut();
         let offset = offset as usize;
         let cells = cells as usize;
 
@@ -122,7 +115,7 @@ where
         position.map(|p| (p as u32, &mut chunks[p..p + cells]))
     }
     fn get(&mut self, offset: u32, cells: u32) -> Option<&mut [[u8; CELL_SIZE]]> {
-        let chunks = self.pad.as_mut().as_chunks_mut::<CELL_SIZE>().0;
+        let chunks = self.cells_mut();
         let offset = offset as usize;
         let cells = cells as usize;
 
@@ -152,7 +145,7 @@ where
             .max(48)
             .next_multiple_of(TAG_SIZE)
             - TAG_SIZE;
-        let cells = u32::try_from((padded_length).div_ceil(CELL_SIZE - KEY_SIZE))
+        let cells = u32::try_from((padded_length).div_ceil(DATA_SIZE))
             .map_err(|_| format!("input must be <= {} bytes", u32::MAX))?;
         if cells > self.len() {
             return Err(format!(
@@ -188,7 +181,7 @@ where
             .checked_sub(TAG_SIZE)
             .filter(|body| *body > 4)
             .ok_or_else(|| "input length is invalid".to_string())?;
-        let cells = u32::try_from(body.div_ceil(CELL_SIZE - KEY_SIZE))
+        let cells = u32::try_from(body.div_ceil(DATA_SIZE))
             .map_err(|_| "input is too large".to_string())?;
         if cells > self.len() {
             return Err("input is too large".to_string());
@@ -255,7 +248,7 @@ fn mac(mac_pad: &[u8; KEY_SIZE], position: u32, ciphertext: &[u8]) -> [u8; TAG_S
 }
 
 fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8], padded_length: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(pad.len() * (CELL_SIZE - KEY_SIZE) + TAG_SIZE);
+    let mut output = Vec::with_capacity(pad.len() * DATA_SIZE + TAG_SIZE);
 
     let mac_pad = array_ref![pad[0], 0, KEY_SIZE];
     let data_pad = pad.iter().flat_map(|cell| &cell[KEY_SIZE..]).copied();
