@@ -33,9 +33,19 @@ _CHECKSUM_RE = re.compile(rb"--- CHECKSUM ([0-9A-Fa-f]{8}) ---")
 # won't contain one.
 SNIFF_SIZE = 1 << 16
 
+# How much of the start of the input says whether it is text (see starts_with_text): a key's first
+# cell. The bytes that text doesn't have are the C0 controls but tab, line feed, form feed and
+# carriage return, and DEL.
+_TEXT_SAMPLE = 1024
+_NOT_TEXT = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+
 _LINE_BYTES = 48  # encodes to 64 base64 characters
 _CHUNK_BYTES = _LINE_BYTES * 1024
 _DECODE_BATCH = 1 << 16
+
+
+class NoArmor(PaddyError):
+    """The input has no armored block of the kind wanted."""
 
 
 def _header(kind: str) -> bytes:
@@ -82,7 +92,7 @@ def decode(lines: Iterable[bytes], output: BinaryIO, kind: str) -> bool:
                 raise PaddyError(f"expected an armored {noun}, but found an armored {found.lower()}")
             break
     else:
-        raise PaddyError(f"no armored {noun} found (missing '{_header(kind).decode()}' line)")
+        raise NoArmor(f"no armored {noun} found (missing '{_header(kind).decode()}' line)")
 
     crc = 0
     expected_crc: int | None = None
@@ -139,7 +149,39 @@ def contains_armor(data: bytes) -> bool:
     return HEADER_PREFIX in data
 
 
+def starts_with_text(data: bytes) -> bool:
+    """Whether `data` starts with a key cell's worth of text, as armor and whatever comes before it
+    do, and as a raw key never does.
+
+    A raw key is random bytes, or zeros where it has been used: the chance that a cell of random
+    bytes has none of the bytes that text lacks is under 1 in 10^50. So what starts with text is
+    armored, perhaps behind more text than SNIFF_SIZE covers, or isn't a key at all.
+    """
+    sample = data[:_TEXT_SAMPLE]
+    return len(sample) == _TEXT_SAMPLE and _NOT_TEXT.search(sample) is None
+
+
 def is_armored_file(path: Path) -> bool:
-    """Guess whether a file is armored, from its start (see SNIFF_SIZE)."""
+    """Whether a file holds an armored block.
+
+    Judged from its start (see SNIFF_SIZE), which keeps a large raw key from being read through,
+    unless that start is text: a block can follow any amount of text, so the file is then searched
+    to its end.
+    """
     with open(path, "rb") as file:
-        return contains_armor(file.read(SNIFF_SIZE))
+        data = file.read(SNIFF_SIZE)
+        if not starts_with_text(data):
+            return contains_armor(data)
+        while not contains_armor(data):
+            more = file.read(SNIFF_SIZE)
+            if not more:
+                return False
+            # With the end of what was searched, where a BEGIN line may be cut in two.
+            data = data[1 - len(HEADER_PREFIX) :] + more
+        return True
+
+
+def is_text_file(path: Path) -> bool:
+    """Whether a file starts with text (see starts_with_text), so that it can't be a raw key."""
+    with open(path, "rb") as file:
+        return starts_with_text(file.read(_TEXT_SAMPLE))

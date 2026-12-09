@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import itertools
 import json
 import os
@@ -22,7 +23,7 @@ from typing import BinaryIO
 import oschmod
 
 from . import armor, core, interrupts, osutil
-from .errors import CoreFailure, PaddyError
+from .errors import CoreFailure, PaddyError, warn
 from .store import (
     CELL_SIZE,
     KIND_LABELS,
@@ -52,11 +53,6 @@ MAX_KEY_MIB = MAX_KEY_SIZE // MiB
 
 
 # -- helpers --------------------------------------------------------------------------
-
-
-def warn(message: str) -> None:
-    sys.stdout.flush()  # keep warnings in order with output when both go to the same place
-    print(f"paddy: {message}", file=sys.stderr)
 
 
 def plural(count: int, noun: str) -> str:
@@ -182,20 +178,44 @@ def read_input(path: str | None) -> bytes:
 
 @contextlib.contextmanager
 def output_to(path: str | None) -> Iterator[BinaryIO]:
-    """Where a result goes: stdout, or a file that is only replaced once the result is ready.
+    """Where a result goes: stdout, a named pipe or device that is written to as it is, or a file
+    that is only replaced once the result is ready.
 
-    File destinations are checked before any work is done, because encrypting or decrypting
-    spends pad material for good: failing to save the result afterwards would lose it.
+    Destinations are checked before any work is done, because encrypting or decrypting spends pad
+    material for good: failing to save the result afterwards would lose it. For the same reason, a
+    result that is complete but can't replace the file is kept beside it (see atomic_file).
+
+    What is yielded may be a terminal, which the caller has to check for.
     """
-    if path is None or path == "-":
+    # Standard output under another name (/dev/stdout, say) is told from the name: when it has been
+    # redirected to a file, the name's stat is that of a regular file, which would be replaced.
+    if path is None or path == "-" or names_stdout(path):
         yield sys.stdout.buffer
         sys.stdout.buffer.flush()
         return
     destination = Path(path)
     if destination.is_dir():
         raise PaddyError(f"{destination} is a directory")
-    with atomic_file(destination) as file:
+    try:
+        mode = destination.stat().st_mode
+    except OSError:
+        mode = None  # nothing is there yet, which makes it a new file
+    if mode is None or stat.S_ISREG(mode):
+        with atomic_file(destination, keep=True) as file:
+            yield file
+        return
+
+    # Replacing a named pipe or a device (/dev/null, say) would put a regular file in its place.
+    # Opened before any work is done, like a file: a named pipe waits here for a reader.
+    if not (stat.S_ISFIFO(mode) or stat.S_ISCHR(mode)):
+        raise PaddyError(f"cannot write to {destination}: it is not a file, a named pipe or a character device")
+    try:
+        file = open(destination, "wb")
+    except OSError as error:
+        raise PaddyError(f"cannot write to {destination}: {error.strerror}") from None
+    with file:
         yield file
+        file.flush()
 
 
 # Characters that a terminal acts on rather than shows: the C0 controls but tab and line breaks, DEL,
@@ -215,47 +235,47 @@ def is_text(data: bytes) -> bool:
 @contextlib.contextmanager
 def data_output(path: str | None) -> Iterator[Callable[[bytes], object]]:
     """Where `decrypt` writes the data, all of it in one call: as output_to, except that a terminal
-    is only shown text.
+    (standard output, or one that -o names) is only shown text.
 
     Anything else would be garbled on the screen, and lost for good, as its pad is erased before it
     is written. So it is saved to a new file in the current directory instead. Like output_to's
     files, that file is created before any work is done, and it is removed again if the data turns
     out to be text.
     """
-    if path not in (None, "-") or not sys.stdout.isatty():
-        with output_to(path) as output:
+    with output_to(path) as output:
+        if not output.isatty():
             yield output.write
-        return
-
-    try:
-        file, saved_as = create_unique_file(Path(), "paddy-decrypted-", ".bin")
-    except OSError as error:
-        raise PaddyError(
-            "cannot create a file in the current directory to save the data in, in case it isn't text "
-            f"({error.strerror or error}); give an output file with -o"
-        ) from None
-    saved = False
-
-    def write(data: bytes) -> None:
-        nonlocal saved
-        if is_text(data):
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
             return
-        file.write(data)
-        file.flush()
-        os.fsync(file.fileno())
-        saved = True
 
-    try:
-        with file:
-            yield write
-    finally:
-        # Closed first, as Windows can't delete an open file.
-        if not saved:
-            os.unlink(saved_as)
-    if saved:
-        warn(f"the data isn't text, so it was saved to {saved_as} instead of being shown")
+        try:
+            file, saved_as = create_unique_file(Path(), "paddy-decrypted-", ".bin")
+        except OSError as error:
+            raise PaddyError(
+                "cannot create a file in the current directory to save the data in, in case it isn't text "
+                f"({error.strerror or error}); give an output file with -o"
+            ) from None
+        saved = False
+
+        def write(data: bytes) -> None:
+            nonlocal saved
+            if is_text(data):
+                output.write(data)
+                output.flush()
+                return
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+            saved = True
+
+        try:
+            with file:
+                yield write
+        finally:
+            # Closed first, as Windows can't delete an open file.
+            if not saved:
+                os.unlink(saved_as)
+        if saved:
+            warn(f"the data isn't text, so it was saved to {saved_as} instead of being shown")
 
 
 @dataclass
@@ -284,6 +304,9 @@ def resolve_key(spec: str, kind: str) -> KeyTarget:
     if armor.is_armored_file(path):
         # Spent cells are erased in place, so the pad must be used in its raw form.
         raise PaddyError(f"{spec} is an armored key; import it with `paddy keys USERNAME import` first")
+    if armor.is_text_file(path):
+        # Used as a pad, text would give away the message that it encrypts.
+        raise PaddyError(f"{spec} starts with text, so it isn't a key: a key is random bytes")
     return KeyTarget(path)
 
 
@@ -333,6 +356,20 @@ class SizeLimit:
 
 
 _STDIN_PATH = re.compile(r"/dev/(?:stdin|fd/0)|/proc/(?:self|thread-self)/fd/0")
+_STDOUT_PATH = re.compile(r"/dev/(?:stdout|fd/1)|/proc/(?:self|thread-self)/fd/1")
+
+
+def _names_stream(path: str, stream: re.Pattern[str]) -> bool:
+    current = os.path.abspath(path)
+    for _ in range(40):
+        if stream.fullmatch(current):
+            return True
+        try:
+            target = os.readlink(current)
+        except OSError:
+            return False
+        current = os.path.normpath(os.path.join(os.path.dirname(current), target))
+    return False
 
 
 def names_stdin(path: str) -> bool:
@@ -342,16 +379,13 @@ def names_stdin(path: str) -> bool:
     Told from the name: macOS's stat describes /dev/fd/0 rather than what it stands for, and opening
     a named pipe to find out would break the pipe of the program that writes to it.
     """
-    current = os.path.abspath(path)
-    for _ in range(40):
-        if _STDIN_PATH.fullmatch(current):
-            return True
-        try:
-            target = os.readlink(current)
-        except OSError:
-            return False
-        current = os.path.normpath(os.path.join(os.path.dirname(current), target))
-    return False
+    return _names_stream(path, _STDIN_PATH)
+
+
+def names_stdout(path: str) -> bool:
+    """Whether `path` stands for the standard output of whoever opens it (/dev/stdout, say), told
+    from the name as names_stdin tells standard input."""
+    return _names_stream(path, _STDOUT_PATH)
 
 
 def record_usage(key: KeyTarget, kind: str, result: core.CoreResult | None) -> None:
@@ -538,7 +572,11 @@ def cmd_contacts_rename(args: argparse.Namespace) -> int:
 
 def cmd_keys_list(args: argparse.Namespace) -> int:
     contact = keys_contact(args)
-    offsets = contact.load_offsets()
+    try:
+        offsets = contact.load_offsets()
+    except PaddyError as error:
+        warn(f"{error}; the keys' usage isn't shown")
+        offsets = {kind: {} for kind in KINDS}
 
     for index, kind in enumerate(KINDS):
         if index:
@@ -578,7 +616,13 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
         # The start of the key says whether it is armored. It is read only once, as a pipe can't
         # be read again.
         head = source.read(armor.SNIFF_SIZE)
-        armored = armor.contains_armor(head)
+        # A start that came up short is all there is. Nothing more is read then: a terminal would
+        # wait for its end a second time.
+        rest: BinaryIO = source if len(head) == armor.SNIFF_SIZE else io.BytesIO()
+        # A raw key is random bytes. What starts with text is armored, behind more text than the
+        # start covers, or isn't a key: stored as one, it would give away what it encrypts.
+        found = armor.contains_armor(head)
+        armored = found or armor.starts_with_text(head)
 
         with atomic_file(destination, discard=wipe, replace=False) as file:
             output = SizeLimit(
@@ -588,11 +632,19 @@ def cmd_keys_import(args: argparse.Namespace) -> int:
             )
             if armored:
                 # Finish the line that the start ends in, so that no line is split in two.
-                lines = itertools.chain((head + source.readline()).splitlines(keepends=True), source)
-                checksummed = armor.decode(lines, output, armor.KEY)
+                lines = itertools.chain((head + rest.readline()).splitlines(keepends=True), rest)
+                try:
+                    checksummed = armor.decode(lines, output, armor.KEY)
+                except armor.NoArmor:
+                    if found:
+                        raise
+                    raise PaddyError(
+                        f"{name} starts with text, and no armored key was found in it; a raw key is random "
+                        "bytes, not text"
+                    ) from None
             else:
                 output.write(head)
-                shutil.copyfileobj(source, output, 1 << 20)
+                shutil.copyfileobj(rest, output, 1 << 20)
             size = output.written
             if size < CELL_SIZE:
                 raise PaddyError(f"{name} is too small to be a key ({size} bytes; keys are at least 1 KiB)")
@@ -838,12 +890,12 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     cells = key.path.stat().st_size // CELL_SIZE
     send_offset = args.send_offset if args.send_offset is not None else cells > SEND_OFFSET_THRESHOLD_CELLS
     checksum = checksum_enabled(args)
-    if args.output in (None, "-") and sys.stdout.isatty() and not args.armor:
-        raise PaddyError("refusing to write binary ciphertext to a terminal; use --armor or --output")
 
     result = None
     try:
         with output_to(args.output) as output:
+            if output.isatty() and not args.armor:
+                raise PaddyError("refusing to write binary ciphertext to a terminal; use --armor or --output")
             plaintext = read_input(args.input)
             # The core erases the pad before it writes the message, and this process writes it out after.
             interrupts.hold("encrypting: finishing first, as the pad is being spent and stopping now would lose the message")

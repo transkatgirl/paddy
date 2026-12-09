@@ -181,7 +181,8 @@ no control characters but tabs and line breaks. Anything else would be garbled
 on the screen, so it is saved to a new file in the current directory instead,
 such as `paddy-decrypted-3f9a1c0b2d4e.bin`, and `decrypt` says which. With
 `-o`, a file that is already there is replaced, but only once the result is
-complete.
+complete. A named pipe or a device, such as `/dev/null`, is written to as it
+is.
 
 `encrypt` takes the first unused stretch of the key that is long enough,
 erases it from the key file, and then writes the message. `decrypt` finds

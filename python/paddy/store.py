@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import itertools
 import json
 import os
 import re
@@ -28,7 +29,7 @@ import oschmod
 from filelock import FileLock, lock_descriptor, unlock_descriptor
 
 from . import armor, interrupts, osutil
-from .errors import PaddyError
+from .errors import PaddyError, warn
 
 # Pads are split into cells; see CELL_SIZE and KEY_SIZE in src/lib.rs. A cell is
 # spent once its first KEY_SIZE bytes (the MAC key) have been zeroed.
@@ -53,6 +54,10 @@ _NAME_RE = re.compile(r"[a-z0-9]+")
 # protected DACL with the matching entries instead.
 PRIVATE_FILE = 0o600
 PRIVATE_DIR = 0o700
+
+# How many keys Contact.delete has open and locked at once: well under the number of files that a
+# process may have open, which is as low as 256 by default (on macOS).
+_ERASE_BATCH = 32
 
 # A cache directory tag (https://bford.info/cachedir/). Backup software that honors it leaves out
 # the directory it is in: borg, restic and GNU tar do with --exclude-caches.
@@ -184,7 +189,7 @@ def move_new_file(source: Path, destination: Path) -> None:
 
 @contextlib.contextmanager
 def atomic_file(
-    path: Path, *, discard: Callable[[Path], None] = os.unlink, replace: bool = True
+    path: Path, *, discard: Callable[[Path], None] = os.unlink, replace: bool = True, keep: bool = False
 ) -> Iterator[BinaryIO]:
     """Write a new file that only replaces `path` once complete, so readers never see a partial write.
 
@@ -192,21 +197,31 @@ def atomic_file(
     is done. If the write fails, the temporary file is removed with `discard` (use `wipe` for
     key material). With `replace` false, a file that has appeared at `path` meanwhile is never
     replaced; PaddyError is raised instead.
+
+    With `keep` true, a file that is complete but can't be moved to `path` (where a locked file is
+    in the way, say) is left under its temporary name, which the PaddyError raised gives. Use it
+    for what can't be made again.
     """
     try:
         file, tmp = create_unique_file(path.parent, f".{path.name}.", ".tmp")
     except OSError as error:
         raise PaddyError(f"cannot write to {path}: {error.strerror}") from None
+    complete = False
     try:
         with file:
             yield file
             file.flush()
             os.fsync(file.fileno())
+        complete = True
         if replace:
             os.replace(tmp, path)
         else:
             move_new_file(tmp, path)
-    except BaseException:
+    except BaseException as error:
+        if keep and complete and isinstance(error, OSError):
+            raise PaddyError(
+                f"cannot save the result as {path} ({error.strerror or error}); it was kept as {tmp} instead"
+            ) from None
         with contextlib.suppress(FileNotFoundError):
             discard(tmp)
         raise
@@ -341,25 +356,32 @@ class Contact:
         """Delete the contact, securely erasing its keys first.
 
         Every file in its key directories is erased, including temporary files left behind by an
-        import or generation that was killed. All of them are locked before any is erased, so a
-        key that another process is using stops the deletion before anything is lost.
+        import or generation that was killed. Each is first checked for use by another process,
+        which stops the deletion before anything is lost. They are then locked and erased a batch
+        at a time (see _ERASE_BATCH): all of a batch are locked before any of it is erased, so a
+        contact with no more keys than that is erased entirely or not at all.
         """
         paths = [
-            Path(root) / name for kind in KINDS for root, _, names in os.walk(self.path / kind) for name in names
+            path
+            for kind in KINDS
+            for root, _, names in os.walk(self.path / kind)
+            for path in (Path(root) / name for name in names)
+            if path.is_file()
         ]
-        with interrupts.deferred(
-            f"deleting {self.username}: finishing first, so that no key is left half erased"
-        ), contextlib.ExitStack() as stack:
-            files = []
+        with interrupts.deferred(f"deleting {self.username}: finishing first, so that no key is left half erased"):
             for path in paths:
-                if path.is_file():
-                    file = stack.enter_context(open(path, "r+b"))
-                    stack.enter_context(key_lock(file, path))
-                    files.append(file)
-            for file in files:
-                _erase(file)
-            # Closed before removal, as Windows can't delete an open file.
-            stack.close()
+                with open(path, "r+b") as file, key_lock(file, path):
+                    pass
+            for batch in itertools.batched(paths, _ERASE_BATCH):
+                with contextlib.ExitStack() as stack:
+                    files = []
+                    for path in batch:
+                        file = stack.enter_context(open(path, "r+b"))
+                        stack.enter_context(key_lock(file, path))
+                        files.append(file)
+                    for file in files:
+                        _erase(file)
+            # Every key is closed by now, as Windows can't delete an open file.
             shutil.rmtree(self.path)
 
     # -- card ---------------------------------------------------------------------------
@@ -445,7 +467,7 @@ class Contact:
             data = json.loads(self.offsets_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             data = {}
-        except json.JSONDecodeError as error:
+        except ValueError as error:  # not JSON, or not UTF-8
             raise PaddyError(f"{self.offsets_path} is invalid: {error}") from None
         if not isinstance(data, dict):
             raise PaddyError(f"{self.offsets_path} is invalid: it must be a JSON object")
@@ -471,27 +493,47 @@ class Contact:
     def _edit_offsets(self) -> Iterator[dict[str, dict[str, int]]]:
         """Read-modify-write offsets.json while holding the contact's lock.
 
-        The file is only rewritten if the offsets changed.
+        The file is only rewritten if the offsets changed. One that is invalid is replaced, with a
+        warning: it only remembers usage for `paddy keys` to show, which the keys' next uses
+        record again, so nothing waits for it to be repaired.
         """
         with self._locked():
-            offsets = self.load_offsets()
-            original = copy.deepcopy(offsets)
+            invalid: PaddyError | None = None
+            try:
+                offsets = self.load_offsets()
+            except PaddyError as error:
+                invalid = error
+                offsets = {kind: {} for kind in KINDS}
+            original = None if invalid else copy.deepcopy(offsets)
             yield offsets
             if offsets != original:
                 text = json.dumps(offsets, indent=2, sort_keys=True) + "\n"
                 with atomic_file(self.offsets_path) as file:
                     file.write(text.encode("utf-8"))
+                if invalid:
+                    warn(f"{invalid}; it was replaced, and the usage it recorded for {self.username}'s keys is lost")
 
     def record_usage(self, kind: str, keyname: str, next_offset: int) -> None:
         """Track the high-water mark (in cells) of a key's usage."""
         with self._edit_offsets() as offsets:
             offsets[kind][keyname] = max(offsets[kind].get(keyname, 0), next_offset)
 
+    def _update_usage(self, update: Callable[[dict[str, dict[str, int]]], object]) -> None:
+        """Change the usage recorded for keys, to go with a change to the keys themselves. A
+        failure only warrants a warning: nothing depends on the record (see _edit_offsets), and a
+        key that has been erased or renamed stays that way."""
+        try:
+            with self._edit_offsets() as offsets:
+                update(offsets)
+        except (PaddyError, OSError) as error:
+            warn(f"the usage recorded for {self.username}'s keys could not be updated: {error}")
+
     def _forget_usage(self, kind: str, keyname: str) -> None:
-        with self._edit_offsets() as offsets:
-            offsets[kind].pop(keyname, None)
+        self._update_usage(lambda offsets: offsets[kind].pop(keyname, None))
 
     def _rename_usage(self, kind: str, old: str, new: str) -> None:
-        with self._edit_offsets() as offsets:
+        def rename(offsets: dict[str, dict[str, int]]) -> None:
             if old in offsets[kind]:
                 offsets[kind][new] = offsets[kind].pop(old)
+
+        self._update_usage(rename)
