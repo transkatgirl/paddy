@@ -100,10 +100,13 @@ where
                 break;
             }
 
-            if array_ref![chunk, 0, KEY_SIZE] != &[0; KEY_SIZE] {
-                contiguous += 1;
-            } else {
+            if array_ref![chunk, 0, KEY_SIZE]
+                .ct_eq(&[0; KEY_SIZE])
+                .to_bool()
+            {
                 contiguous = 0;
+            } else {
+                contiguous += 1;
             }
 
             if contiguous == cells {
@@ -274,7 +277,7 @@ fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8
     let (data, tag) = data.split_at(data.len() - TAG_SIZE);
     let tag = tag.as_array::<TAG_SIZE>().unwrap();
 
-    if !mac(mac_pad, position, data).ct_eq(tag).to_bool() {
+    if mac(mac_pad, position, data).ct_ne(tag).to_bool() {
         return None;
     }
 
