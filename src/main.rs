@@ -99,6 +99,7 @@ fn generate(
     const BLOCK_SIZE: usize = CELL_SIZE * 64;
 
     let path = path.as_ref();
+    let megabytes = megabytes.min(u32::MAX / (1024 * 1024 / CELL_SIZE) as u32);
 
     let mut sources = {
         let mut items = Vec::with_capacity(sources.len());
@@ -158,6 +159,13 @@ fn generate(
         })?;
 
         for (index, (buffer, _)) in sources.iter().enumerate() {
+            if buffer.iter().all(|byte| *byte == buffer[0]) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "source returned constant data",
+                ));
+            }
+
             if sources[..index].iter().any(|(other, ..)| other == buffer) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
