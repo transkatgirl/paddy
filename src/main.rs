@@ -10,7 +10,12 @@ Limitations:
     - Pads > 8MiB use send offset + require offset by default
 - Broken or closed stdout will still erase pad
 
-TODO: Zero sensitive buffers with the `zeroize` crate
+TODO:
+- Create `paddy` Rust library
+- Zero sensitive buffers with the `zeroize` crate
+- Binary:
+    - Protect newly generated pads with -rw-r--r-- permissions
+    - Make error handling more user friendly
 
 */
 
