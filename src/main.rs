@@ -14,7 +14,7 @@ TODO:
 - Create `paddy` Rust library
 - Zero sensitive buffers with the `zeroize` crate
 - Binary:
-    - Protect newly generated pads with -rw------- permissions
+    - Set filesystem permissions on Windows
     - Make error handling more user friendly
 
 */
@@ -25,7 +25,7 @@ use std::{
     ffi::OsString,
     fmt::{self, Display, Formatter},
     fs::{File, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, IsTerminal, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -33,6 +33,10 @@ use std::{
 };
 
 use rand::{RngReader, rngs::SysRng};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use rdrand::{RdRand, RdSeed};
 
@@ -125,13 +129,29 @@ fn generate(
 
     eprintln!("pad: {}", path.to_string_lossy());
 
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    let mut file = options.open(path)?;
 
     file.try_lock().map_err(io::Error::from)?;
 
+    let is_terminal = cfg!(unix) && io::stderr().is_terminal();
+
     for i in 0..(megabytes.saturating_mul(16)) {
         if i % 16 == 0 {
-            eprintln!("generating {}/{megabytes} MiB...", (i / 16) + 1);
+            eprintln!(
+                "{}generating {}/{megabytes} MiB...",
+                if i != 0 && is_terminal {
+                    "\x1b[A\x1b[K"
+                } else {
+                    ""
+                },
+                (i / 16) + 1
+            );
         }
 
         thread::scope(|s| {
