@@ -14,7 +14,7 @@ TODO:
 - Create `paddy` Rust library
 - Zero sensitive buffers with the `zeroize` crate
 - Binary:
-    - Protect newly generated pads with -rw-r--r-- permissions
+    - Protect newly generated pads with -rw------- permissions
     - Make error handling more user friendly
 
 */
