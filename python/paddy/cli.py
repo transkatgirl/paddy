@@ -756,11 +756,6 @@ def cmd_generate(args: argparse.Namespace) -> int:
             raise PaddyError(f"no such entropy source: {source}")
         # Absolute, so that the core can't take it for one of its own sources (`-`, `getrandom`, ...).
         sources.append(os.path.abspath(source))
-    if not args.source and not args.rdseed:
-        warn(
-            "warning: the operating system's generator is the only entropy source; pads should come "
-            "from a true random source, with it only whitening that (see --source and --rdseed)"
-        )
 
     # The core creates the key with the default permissions, so it is generated in a private
     # directory beside where it goes, and only moved into place once complete.

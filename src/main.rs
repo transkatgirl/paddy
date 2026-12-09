@@ -7,7 +7,7 @@ Limitations:
     - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
 - Decrypting without require offset has worst-case cost of O(Pad*Input)
-    - Pads > 8MiB use send offset + require offset by default
+    - Pads > 8MiB use encode_offset + require_offset by default
 - Broken or closed stdout will still erase pad
 
 TODO:
@@ -61,6 +61,15 @@ impl Source {
 
         Ok(self)
     }
+    fn is_likely_prng(&self) -> bool {
+        match self {
+            Self::Path(path) => path.ends_with("dev/random") || path.ends_with("dev/urandom"),
+            Self::Stdin => false,
+            Self::RdSeed => false,
+            Self::RdRand => true,
+            Self::GetRandom => true,
+        }
+    }
     fn into_reader(self) -> io::Result<Box<dyn Read + Send>> {
         Ok(match self {
             Source::Path(path) => Box::new(File::open(&path)?),
@@ -111,17 +120,23 @@ fn generate(
     let megabytes = megabytes.min(u32::MAX / (1024 * 1024 / CELL_SIZE) as u32);
 
     let mut sources = {
+        let mut prng_only = true;
         let mut items = Vec::with_capacity(sources.len());
         let mut item_set = HashSet::with_capacity(sources.len());
 
         for source in sources.map(Source::from) {
             let canonicalized = source.clone().canonicalize()?;
+            prng_only &= canonicalized.is_likely_prng();
 
             if item_set.insert(canonicalized.clone()) {
                 eprintln!("source: {canonicalized}");
 
                 items.push(([0u8; BLOCK_SIZE], source.into_reader()?));
             }
+        }
+
+        if prng_only {
+            eprintln!("warning: only PRNG sources are present");
         }
 
         items
@@ -194,9 +209,9 @@ fn generate(
 fn usage() -> ExitCode {
     eprintln!(
         "usage:
-    paddy encrypt <pad file> (send offset?) (minimum length)
-    paddy decrypt <pad file> (require offset?)
-    paddy generate <pad file> <megabytes> <sources ...>"
+    paddy encrypt  <pad: path> (encode_offset:  bool)  (min_length: NonZeroU32)
+    paddy decrypt  <pad: path> (require_offset: bool)
+    paddy generate <pad: path> <megabytes: NonZeroU32> <stdin | rdseed | rdrand | getrandom | path (e.g. /dev/hwrng)> ..."
     );
     ExitCode::from(2)
 }
@@ -285,7 +300,7 @@ fn main() -> ExitCode {
 
     let output = if encrypt {
         eprintln!(
-            "encrypting {} bytes (send_offset: {}, min_length: {:?})...",
+            "encrypting {} bytes (encode_offset: {}, min_length: {:?})...",
             input.len(),
             offset_mode,
             min_length,
@@ -332,12 +347,17 @@ fn main() -> ExitCode {
 
             if encrypt {
                 eprintln!(
-                    "offset: {}/{} ({:.2}%)\nconsumed: {} ({:.2}%)\n",
+                    "offset: {}/{} ({:.2}%)\nconsumed: {} ({:.2}%){}\n",
                     output.offset,
                     pad.len(),
                     (output.offset as f64 / pad.len() as f64) * 100.0,
                     output.cells,
                     (output.cells as f64 / pad.len() as f64) * 100.0,
+                    if (output.offset + output.cells) as f64 / pad.len() as f64 > 0.9 {
+                        "\nwarning: pad is >90% used"
+                    } else {
+                        ""
+                    }
                 );
             } else {
                 eprintln!(
