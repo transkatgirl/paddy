@@ -67,7 +67,7 @@ impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
         let mut contiguous = 0;
 
         for (index, chunk) in chunks.iter().enumerate().skip(offset) {
-            if index > u32::MAX as usize {
+            if index >= u32::MAX as usize {
                 break;
             }
 
@@ -247,6 +247,7 @@ pub fn encode_offset_message(mut data: Vec<u8>, offset: u32) -> Vec<u8> {
 
 pub fn decode_offset_message(mut data: Vec<u8>) -> (Vec<u8>, Option<u32>) {
     if let Some(footer_offset) = data.len().checked_sub(OFFSET_MESSAGE_FOOTER.len() + 4)
+        && footer_offset.is_multiple_of(TAG_SIZE)
         && data.ends_with(OFFSET_MESSAGE_FOOTER)
     {
         let offset = u32::from_le_bytes(*array_ref![&data[footer_offset..], 0, 4]);
