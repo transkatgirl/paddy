@@ -13,7 +13,6 @@ Limitations:
 
 TODO:
 - Create `paddy` Rust library
-- Zero sensitive buffers with the `zeroize` crate
 - Binary:
     - Add ctrl+c handling
     - Set filesystem permissions on Windows
@@ -28,12 +27,14 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, IsTerminal, Read, Write},
     num::NonZeroU32,
+    ops::{Deref, DerefMut},
     path::PathBuf,
     process::ExitCode,
     thread,
 };
 
 use rand::{RngReader, rngs::SysRng};
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -133,7 +134,7 @@ fn generate(
                 eprintln!("source: {canonicalized}");
 
                 prng_only &= canonicalized.is_likely_prng();
-                items.push(([0u8; BLOCK_SIZE], source.into_reader()?));
+                items.push((Zeroizing::new([0; BLOCK_SIZE]), source.into_reader()?));
             }
         }
 
@@ -162,7 +163,7 @@ fn generate(
         thread::scope(|s| {
             let handles = sources
                 .iter_mut()
-                .map(|source| s.spawn(|| source.1.read_exact(&mut source.0)))
+                .map(|source| s.spawn(|| source.1.read_exact(source.0.deref_mut())))
                 .collect::<Vec<_>>();
 
             handles.into_iter().try_for_each(|h| h.join().unwrap())
@@ -184,13 +185,15 @@ fn generate(
             }
         }
 
-        let mut block = [0u8; BLOCK_SIZE];
+        let mut block = Zeroizing::new([0; BLOCK_SIZE]);
 
         for (buffer, _) in &sources {
-            block.iter_mut().zip(buffer).for_each(|(p, s)| *p ^= s);
+            for (p, s) in block.iter_mut().zip(buffer.iter()) {
+                *p ^= s
+            }
         }
 
-        file.write_all(&block)?;
+        file.write_all(block.deref())?;
     }
 
     file.sync_data()
@@ -301,7 +304,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut input = Vec::new();
+    let mut input = Zeroizing::new(Vec::new());
     if let Err(error) = io::stdin().read_to_end(&mut input) {
         eprintln!("failed to read from stdin: {error}");
         return ExitCode::FAILURE;
@@ -319,7 +322,7 @@ fn main() -> ExitCode {
 
         pad.encrypt(input, min_length).map(|mut output| {
             if offset_mode {
-                output.data = encode_offset_message(output.data, output.offset);
+                encode_offset_message(&mut output.data, output.offset);
             }
 
             output
@@ -331,14 +334,14 @@ fn main() -> ExitCode {
             offset_mode
         );
 
-        let (data, offset) = decode_offset_message(input);
+        let (data, offset) = decode_offset_message(&input);
 
         if offset.is_none() && offset_mode {
             eprintln!("unable to decode message footer");
             return ExitCode::FAILURE;
         }
 
-        match pad.decrypt(&data, offset) {
+        match pad.decrypt(data, offset) {
             Ok(output) => Ok(output),
             Err(error)
                 if offset.is_some() && !offset_mode && error != "input length is invalid" =>

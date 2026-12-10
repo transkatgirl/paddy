@@ -3,6 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self},
     iter,
+    ops::Deref,
     path::Path,
 };
 
@@ -10,6 +11,7 @@ use arrayref::array_ref;
 use ctutils::CtEq;
 use memmap2::MmapMut;
 use polyval::{Polyval, universal_hash::UniversalHash};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const CELL_SIZE: usize = 1024;
 pub const TAG_SIZE: usize = polyval::BLOCK_SIZE;
@@ -167,7 +169,7 @@ impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
 pub struct PadOperationOutput {
     pub offset: u32,
     pub cells: u32,
-    pub data: Vec<u8>,
+    pub data: Zeroizing<Vec<u8>>,
 }
 
 fn is_spent(cell: &[u8; CELL_SIZE]) -> bool {
@@ -180,8 +182,8 @@ fn is_spent(cell: &[u8; CELL_SIZE]) -> bool {
             .to_bool()
 }
 
-fn spend(offset: u32, pad: &mut [[u8; CELL_SIZE]], data: Vec<u8>) -> PadOperationOutput {
-    pad.fill([0; CELL_SIZE]);
+fn spend(offset: u32, pad: &mut [[u8; CELL_SIZE]], data: Zeroizing<Vec<u8>>) -> PadOperationOutput {
+    pad.as_flattened_mut().zeroize();
 
     PadOperationOutput {
         offset,
@@ -190,18 +192,28 @@ fn spend(offset: u32, pad: &mut [[u8; CELL_SIZE]], data: Vec<u8>) -> PadOperatio
     }
 }
 
-fn mac(cell: &[u8; CELL_SIZE], position: u32, ciphertext: &[u8]) -> [u8; TAG_SIZE] {
+fn mac(cell: &[u8; CELL_SIZE], position: u32, ciphertext: &[u8]) -> Zeroizing<[u8; TAG_SIZE]> {
     let mut hash = Polyval::new(array_ref![cell, 0, polyval::KEY_SIZE].into());
     hash.update_padded(&position.to_le_bytes());
     hash.update_padded(ciphertext);
     hash.update_padded(&(ciphertext.len() as u64).to_le_bytes());
 
-    let tag: [u8; TAG_SIZE] = hash.finalize().into();
-    array::from_fn(|i| tag[i] ^ cell[polyval::KEY_SIZE + i])
+    let mut tag = hash.finalize();
+    let masked = Zeroizing::new(array::from_fn(|i| tag[i] ^ cell[polyval::KEY_SIZE + i]));
+    tag.zeroize();
+
+    masked
 }
 
-fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8], padded_length: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(pad.len() * DATA_SIZE + TAG_SIZE);
+fn encrypt(
+    position: u32,
+    pad: &[[u8; CELL_SIZE]],
+    data: &[u8],
+    padded_length: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut output = Zeroizing::new(Vec::with_capacity(
+        pad.len() * DATA_SIZE + TAG_SIZE + OFFSET_MESSAGE_ADDED_SIZE,
+    ));
     let data_pad = pad.iter().flat_map(|cell| &cell[KEY_SIZE..]).copied();
 
     let data = u32::try_from(data.len())
@@ -213,19 +225,20 @@ fn encrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8], padded_length: u
         .take(padded_length);
 
     output.extend(data.zip(data_pad).map(|(d, s)| d ^ s));
-    output.extend(mac(&pad[0], position, &output));
+    let mac = mac(&pad[0], position, output.deref());
+    output.extend(mac.iter());
 
     output
 }
 
-fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8>> {
+fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let (data, tag) = data.split_last_chunk::<TAG_SIZE>().unwrap();
 
     if mac(&pad[0], position, data).ct_ne(tag).to_bool() {
         return None;
     }
 
-    let mut output = Vec::with_capacity(data.len());
+    let mut output = Zeroizing::new(Vec::with_capacity(data.len()));
 
     let data_pad = pad.iter().flat_map(|cell| &cell[KEY_SIZE..]);
     let mut data = data.iter().zip(data_pad).map(|(d, s)| d ^ s);
@@ -238,23 +251,21 @@ fn decrypt(position: u32, pad: &[[u8; CELL_SIZE]], data: &[u8]) -> Option<Vec<u8
 }
 
 pub const OFFSET_MESSAGE_FOOTER: &[u8; 8] = b"PADDYMSG";
+pub const OFFSET_MESSAGE_ADDED_SIZE: usize = 4 + OFFSET_MESSAGE_FOOTER.len();
 
-pub fn encode_offset_message(mut data: Vec<u8>, offset: u32) -> Vec<u8> {
+pub fn encode_offset_message(data: &mut Vec<u8>, offset: u32) {
     data.extend(offset.to_le_bytes());
     data.extend(OFFSET_MESSAGE_FOOTER);
-    data
 }
 
-pub fn decode_offset_message(mut data: Vec<u8>) -> (Vec<u8>, Option<u32>) {
-    if let Some(footer_offset) = data.len().checked_sub(OFFSET_MESSAGE_FOOTER.len() + 4)
+pub fn decode_offset_message(data: &[u8]) -> (&[u8], Option<u32>) {
+    if let Some(footer_offset) = data.len().checked_sub(OFFSET_MESSAGE_ADDED_SIZE)
         && footer_offset.is_multiple_of(TAG_SIZE)
         && data.ends_with(OFFSET_MESSAGE_FOOTER)
     {
         let offset = u32::from_le_bytes(*array_ref![&data[footer_offset..], 0, 4]);
 
-        data.truncate(footer_offset);
-
-        (data, Some(offset))
+        (&data[..footer_offset], Some(offset))
     } else {
         (data, None)
     }
