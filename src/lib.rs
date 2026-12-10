@@ -71,11 +71,7 @@ impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
                 break;
             }
 
-            contiguous = if chunk[..KEY_SIZE].ct_eq(&[0; KEY_SIZE]).to_bool() {
-                0
-            } else {
-                contiguous + 1
-            };
+            contiguous = if is_spent(chunk) { 0 } else { contiguous + 1 };
 
             if contiguous == cells {
                 let position = index + 1 - cells;
@@ -90,13 +86,7 @@ impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
             .cells_mut()
             .get_mut(offset as usize..offset.checked_add(cells)? as usize)?;
 
-        pad.iter()
-            .all(|chunk| {
-                array_ref![chunk, 0, KEY_SIZE]
-                    .ct_ne(&[0; KEY_SIZE])
-                    .to_bool()
-            })
-            .then_some(pad)
+        pad.iter().all(|chunk| !is_spent(chunk)).then_some(pad)
     }
     pub fn encrypt(
         &mut self,
@@ -178,6 +168,16 @@ pub struct PadOperationOutput {
     pub offset: u32,
     pub cells: u32,
     pub data: Vec<u8>,
+}
+
+fn is_spent(cell: &[u8; CELL_SIZE]) -> bool {
+    // hack to handle 512 byte sectors
+    array_ref![cell, 0, KEY_SIZE]
+        .ct_eq(&[0; KEY_SIZE])
+        .to_bool()
+        || array_ref![cell, CELL_SIZE / 2, KEY_SIZE]
+            .ct_eq(&[0; KEY_SIZE])
+            .to_bool()
 }
 
 fn spend(offset: u32, pad: &mut [[u8; CELL_SIZE]], data: Vec<u8>) -> PadOperationOutput {
