@@ -6,6 +6,7 @@ Limitations:
 - DO NOT KEEP COPIES OF THE PAD FILE OR SHARE IT AMONG MULTIPLE SENDERS; SPENT PAD MUST NEVER BE REUSED
     - Exclude pads from snapshots and backups
 - Modifying the underlying Pad file directly can cause UB (see https://docs.rs/memmap2/0.9.12/memmap2/struct.MmapMut.html)
+- Serial terminal sources are not properly handled by generate
 - Decrypting without require_offset has worst-case cost of O(Pad*Input)
     - Pads > 8MiB use encode_offset + require_offset by default
 - Broken or closed stdout will still erase pad
@@ -14,8 +15,8 @@ TODO:
 - Create `paddy` Rust library
 - Zero sensitive buffers with the `zeroize` crate
 - Binary:
+    - Add ctrl+c handling
     - Set filesystem permissions on Windows
-    - Make error handling more user friendly
 
 */
 
@@ -24,10 +25,10 @@ use std::{
     env,
     ffi::OsString,
     fmt::{self, Display, Formatter},
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind, IsTerminal, Read, Write},
     num::NonZeroU32,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     thread,
 };
@@ -110,13 +111,12 @@ impl From<OsString> for Source {
 }
 
 fn generate(
-    path: impl AsRef<Path>,
+    mut file: File,
     sources: impl ExactSizeIterator<Item = OsString>,
     megabytes: u32,
 ) -> io::Result<()> {
     const BLOCK_SIZE: usize = CELL_SIZE * 64;
 
-    let path = path.as_ref();
     let megabytes = megabytes.min(u32::MAX / (1024 * 1024 / CELL_SIZE) as u32);
 
     let mut sources = {
@@ -141,18 +141,6 @@ fn generate(
 
         items
     };
-
-    eprintln!("pad: {}", path.to_string_lossy());
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-
-    #[cfg(unix)]
-    options.mode(0o600);
-
-    let mut file = options.open(path)?;
-
-    file.try_lock().map_err(io::Error::from)?;
 
     let is_terminal = cfg!(unix) && io::stderr().is_terminal();
 
@@ -240,8 +228,32 @@ fn main() -> ExitCode {
                 return usage();
             }
 
-            return if let Err(error) = generate(path, args, megabytes) {
+            eprintln!("pad: {}", path.to_string_lossy());
+
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+
+            #[cfg(unix)]
+            options.mode(0o600);
+
+            let pad = match options.open(&path).and_then(|f| {
+                f.try_lock().map_err(io::Error::from)?;
+                Ok(f)
+            }) {
+                Ok(pad) => pad,
+                Err(error) => {
+                    eprintln!("error opening pad: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            return if let Err(error) = generate(pad, args, megabytes) {
                 eprintln!("I/O error: {error}");
+
+                if let Err(error) = fs::remove_file(path) {
+                    eprintln!("error removing pad: {error}");
+                }
+
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
