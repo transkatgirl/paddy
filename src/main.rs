@@ -119,6 +119,8 @@ fn generate(
 
     let megabytes = megabytes.min(u32::MAX / (1024 * 1024 / CELL_SIZE) as u32);
 
+    file.try_lock().map_err(io::Error::from)?;
+
     let mut sources = {
         let mut prng_only = true;
         let mut items = Vec::with_capacity(sources.len());
@@ -236,10 +238,7 @@ fn main() -> ExitCode {
             #[cfg(unix)]
             options.mode(0o600);
 
-            let pad = match options.open(&path).and_then(|f| {
-                f.try_lock().map_err(io::Error::from)?;
-                Ok(f)
-            }) {
+            let pad = match options.open(&path) {
                 Ok(pad) => pad,
                 Err(error) => {
                     eprintln!("error opening pad: {error}");
