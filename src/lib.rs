@@ -134,7 +134,7 @@ impl<T: AsMut<[u8]> + AsRef<[u8]>, H> Pad<T, H> {
         let cells = data
             .len()
             .checked_sub(TAG_SIZE)
-            .filter(|body| *body > 4)
+            .filter(|body| *body >= 32 && body.is_multiple_of(TAG_SIZE))
             .and_then(|body| u32::try_from(body.div_ceil(DATA_SIZE)).ok())
             .filter(|cells| *cells <= self.len())
             .ok_or("input length is invalid")?;
